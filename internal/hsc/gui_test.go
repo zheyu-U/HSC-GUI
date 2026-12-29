@@ -5,11 +5,19 @@ package hsc
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 // useTempState 把 stateDir 指到临时目录，测试结束后还原全局状态。
 func useTempState(t *testing.T) string {
@@ -31,21 +39,28 @@ func writeTestJSON(t *testing.T, name string, v any) {
 	}
 }
 
-// 服务器确认全部完成后，本地把文档行标记成已完成（只动文档行，不动视频）。
-func TestMarkDocRowsPassed(t *testing.T) {
-	scan := &ScanResult{Rows: []ScanRow{
-		{Module: "insertdoc", Type: "document", IsPassed: false},
-		{Module: "insertdoc", Type: "document", IsPassed: true},
-		{Module: "insertvideo", Type: "video", IsPassed: false},
-	}}
-	if marked := markDocRowsPassed(scan); marked != 1 {
-		t.Fatalf("应只标记 1 个未完成文档，got %d", marked)
+func TestTaskLogAfterRotation(t *testing.T) {
+	useTempState(t)
+	if err := ensureStateDirs(); err != nil {
+		t.Fatal(err)
 	}
-	if !scan.Rows[0].IsPassed || !scan.Rows[1].IsPassed {
-		t.Fatal("文档行应全部标记为已完成")
+	appendLogLine("10:00:00", "完成 9，跳过 0，失败 0")
+	mark := markTaskLog()
+	appendLogLine("10:00:01", "完成 3，跳过 0，失败 1")
+	path := statePath("gcli.log")
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
 	}
-	if scan.Rows[2].IsPassed {
-		t.Fatal("视频行不应该被标记")
+	appendLogLine("10:00:02", "提交完成：成功 2，跳过 1，失败 0")
+	text := mark.appended()
+	if strings.Contains(text, "完成 9") {
+		t.Fatalf("结果包含上一轮统计: %q", text)
+	}
+	if done, skipped, failed, ok := parseDocLog(text); !ok || done != 3 || skipped != 0 || failed != 1 {
+		t.Fatalf("轮转文件中的文档统计未被读取: %q", text)
+	}
+	if done, skipped, failed, ok := parseQuizSubmitCounts(text); !ok || done != 2 || skipped != 1 || failed != 0 {
+		t.Fatalf("新文件中的交卷统计未被读取: %q", text)
 	}
 }
 
@@ -64,6 +79,9 @@ func TestParseDocLog(t *testing.T) {
 	// 多次运行取最后一次
 	if done, _, _, _ := parseDocLog("完成 1，跳过 0，失败 0\n完成 9，跳过 0，失败 2\n"); done != 9 {
 		t.Fatalf("应取最后一次统计，got done=%d", done)
+	}
+	if done, skipped, failed, ok := parseDocLog("[10:00:00] 文档任务点已全部完成，跳过 4 个\n"); !ok || done != 0 || skipped != 4 || failed != 0 {
+		t.Fatal("上游确认文档此前已完成时应只计为跳过")
 	}
 }
 
@@ -137,6 +155,57 @@ func TestBuildCourseDetailWithDocs(t *testing.T) {
 	if detail.DocScanned || len(detail.Docs) != 0 {
 		t.Fatalf("另一门课的 scan.json 不应被采用: scanned=%v docs=%d", detail.DocScanned, len(detail.Docs))
 	}
+
+	// 同一课程的另一教学班也不能复用视频、文档或测验附件。
+	target.ClazzID = "k2"
+	writeTestJSON(t, "target.json", target)
+	writeTestJSON(t, "scan.json", ScanResult{CourseID: target.CourseID, Rows: []ScanRow{{Type: "document", WorkID: "w1"}}})
+	detail, err = buildCourseDetail()
+	if err != nil || !detail.Stale || detail.DocScanned || len(detail.Videos) > 0 || len(detail.Docs) > 0 {
+		t.Fatalf("不应展示其他教学班的缓存: %+v, %v", detail, err)
+	}
+	if _, err := loadCourseScan(target); err == nil {
+		t.Fatal("不应采用其他教学班的附件扫描结果")
+	}
+}
+
+func TestSelectCourseRefreshesOtherClassOnce(t *testing.T) {
+	useTempState(t)
+	old := Target{CourseID: "1000", ClazzID: "2001", CPI: "3000"}
+	target := Target{CourseID: old.CourseID, ClazzID: "2002", CPI: old.CPI}
+	writeTestJSON(t, "target.json", old)
+	writeTestJSON(t, "course.json", CourseSnapshot{Target: old})
+	writeTestJSON(t, "scan.json", ScanResult{CourseID: old.CourseID})
+	chapterRequests := 0
+	c := newClient(NewJar())
+	c.hc.Transport = testRoundTripper(func(req *http.Request) (*http.Response, error) {
+		var body string
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/studentcourse"):
+			if req.URL.Query().Get("clazzid") != target.ClazzID {
+				return nil, fmt.Errorf("请求未使用新教学班")
+			}
+			chapterRequests++
+			body = `<html><body>toOld('0','1001')</body></html>`
+		case strings.HasSuffix(req.URL.Path, "/knowledge/cards"):
+			if req.URL.Query().Get("num") == "0" {
+				body = `mArg = {"attachments":[{"type":"video","objectid":"v1","attDuration":60},{"type":"document","property":{"name":"新班文档"}}]};`
+			}
+		default:
+			return nil, fmt.Errorf("意外请求: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+
+	for range 2 {
+		detail, err := selectCourseTarget(c, target, false)
+		if err != nil || detail.Stale || !detail.DocScanned || len(detail.Docs) != 1 || detail.Docs[0].Title != "新班文档" {
+			t.Fatalf("应加载新教学班的快照与附件: %+v, %v", detail, err)
+		}
+	}
+	if chapterRequests != 1 {
+		t.Fatalf("切班应重新抓取一次，随后复用缓存，实际抓取 %d 次", chapterRequests)
+	}
 }
 
 func TestCourseDetailSlicesNotNull(t *testing.T) {
@@ -174,11 +243,14 @@ func TestCourseDetailSlicesNotNull(t *testing.T) {
 
 func TestMarkSnapshotPassed(t *testing.T) {
 	useTempState(t)
+	target := Target{CourseID: "c1", ClazzID: "k1"}
 	writeTestJSON(t, "course.json", CourseSnapshot{
+		Target: target,
 		Videos: []VideoPoint{{ObjectID: "v1"}, {ObjectID: "v2"}},
 	})
 
-	markSnapshotPassed("v1")
+	markSnapshotPassed(target, "v1")
+	markSnapshotPassed(Target{CourseID: "c1", ClazzID: "k2"}, "v2")
 
 	var snap CourseSnapshot
 	if err := readJSON(statePath("course.json"), &snap); err != nil {
@@ -192,7 +264,7 @@ func TestMarkSnapshotPassed(t *testing.T) {
 	}
 }
 
-func TestIsDocTaskRow(t *testing.T) {
+func TestIsDocPoint(t *testing.T) {
 	cases := []struct {
 		name string
 		row  ScanRow
@@ -204,9 +276,56 @@ func TestIsDocTaskRow(t *testing.T) {
 		{"其他附件", ScanRow{Module: "insertimage", Type: "image"}, false},
 	}
 	for _, c := range cases {
-		if got := isDocTaskRow(c.row); got != c.want {
+		if got := isDocPoint(c.row); got != c.want {
 			t.Errorf("%s: got %v want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestPlayVideoQueueDefersConvertingVideo(t *testing.T) {
+	videos := []VideoPoint{{ObjectID: "pending"}, {ObjectID: "ready"}}
+	var order, failed []int
+	var waits []float64
+	readyAttempts := 0
+	completed := playVideoQueue(videos, func(index int, video VideoPoint) error {
+		order = append(order, index)
+		if video.ObjectID == "pending" {
+			return &notReadyError{Status: "converting"}
+		}
+		readyAttempts++
+		if readyAttempts == 1 {
+			return fmt.Errorf("临时网络错误")
+		}
+		return nil
+	}, make(chan struct{}), func(count int, seconds float64) bool {
+		if count != 1 {
+			t.Fatalf("等待队列只应包含 1 个视频，实际 %d", count)
+		}
+		waits = append(waits, seconds)
+		return true
+	}, func(index int, _ VideoPoint, _ error) {
+		failed = append(failed, index)
+	})
+	if !completed || !slices.Equal(order, []int{1, 2, 2, 1, 1, 1}) ||
+		!slices.Equal(waits, []float64{60, 120, 240}) || !slices.Equal(failed, []int{1}) {
+		t.Fatalf("重试结果不符: completed=%v order=%v waits=%v failed=%v", completed, order, waits, failed)
+	}
+}
+
+func TestPlayVideoQueueStopsWhileWaiting(t *testing.T) {
+	cancel := make(chan struct{})
+	attempts := 0
+	completed := playVideoQueue([]VideoPoint{{}}, func(_ int, _ VideoPoint) error {
+		attempts++
+		return &notReadyError{Status: "waiting"}
+	}, cancel, func(_ int, seconds float64) bool {
+		close(cancel)
+		return !sleepPlay(seconds, cancel)
+	}, func(_ int, _ VideoPoint, _ error) {
+		t.Fatal("用户停止时不应记为失败")
+	})
+	if completed || attempts != 1 {
+		t.Fatalf("停止后不应重试: completed=%v attempts=%d", completed, attempts)
 	}
 }
 

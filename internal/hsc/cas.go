@@ -61,7 +61,7 @@ func fetchPublicKey(c *Client) (string, error) {
 		PublicKey string `json:"publicKey"`
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return "", fmt.Errorf("解析 RSA 响应失败: %w (%s)", err, truncate(string(data), 80))
+		return "", fmt.Errorf("解析 RSA 响应失败：平台返回的内容不是有效的 JSON")
 	}
 	if out.PublicKey == "" {
 		return "", fmt.Errorf("RSA 公钥为空")
@@ -81,7 +81,7 @@ func rsaEncryptBase64(b64Key, plain string) (string, error) {
 		if k, err2 := x509.ParsePKCS1PublicKey(der); err2 == nil {
 			pub = k
 		} else {
-			return "", fmt.Errorf("解析公钥失败: %w", err)
+			return "", fmt.Errorf("解析公钥失败：%w", err)
 		}
 	}
 	rsaPub, ok := pub.(*rsa.PublicKey)
@@ -136,7 +136,7 @@ type casLoginResult struct {
 }
 
 // submitLogin 提交账号密码 + 验证码
-func submitLogin(c *Client, lt, execution, username, password, code string) (casLoginResult, error) {
+func submitLogin(c *Client, lt, execution, username, password, code, phoneCode string) (casLoginResult, error) {
 	pub, err := fetchPublicKey(c)
 	if err != nil {
 		return casLoginResult{}, err
@@ -157,7 +157,7 @@ func submitLogin(c *Client, lt, execution, username, password, code string) (cas
 	form["ul"] = ul
 	form["pl"] = pl
 	form["code"] = code
-	form["phoneCode"] = ""
+	form["phoneCode"] = phoneCode
 	form["lt"] = lt
 	form["execution"] = execution
 	form["_eventId"] = "submit"
@@ -177,6 +177,13 @@ func submitLogin(c *Client, lt, execution, username, password, code string) (cas
 	html := string(body)
 	msg := extractHidden(html, "errormsghide")
 	need2FA := strings.Contains(html, `id="phoneCode"`)
+	if need2FA {
+		// 保存这次挑战，下一次带 --phone-code 时复用，避免重新触发一条新验证码
+		_ = writeJSON(statePath("login-2fa.json"), map[string]string{
+			"lt": lt, "execution": execution, "code": code,
+		})
+		_ = c.Jar.SaveAs(statePath("login-2fa-cookies.json"))
+	}
 	if msg == "" && need2FA {
 		msg = "需要企业微信验证码(2FA)"
 	}
@@ -187,12 +194,37 @@ func submitLogin(c *Client, lt, execution, username, password, code string) (cas
 }
 
 func extractHidden(html, id string) string {
-	re := regexp.MustCompile(`id="` + id + `">([^<]*)<`)
-	m := re.FindStringSubmatch(html)
-	if len(m) > 1 {
-		return m[1]
+	marker := `id="` + id + `"`
+	i := strings.Index(html, marker)
+	if i < 0 {
+		return ""
 	}
-	return ""
+	// 错误文案里常嵌有 <span> 等标签，只取到下一个 < 会把句子截断。
+	// 这里按标签名找到该元素的结束标签，再剥掉内部标签取全文。
+	open := strings.LastIndexByte(html[:i], '<')
+	if open < 0 {
+		return ""
+	}
+	gt := strings.IndexByte(html[open:], '>')
+	if gt < 0 {
+		return ""
+	}
+	nameEnd := open + 1
+	for nameEnd < len(html) && html[nameEnd] != ' ' && html[nameEnd] != '\t' &&
+		html[nameEnd] != '\n' && html[nameEnd] != '>' && html[nameEnd] != '/' {
+		nameEnd++
+	}
+	tag := html[open+1 : nameEnd]
+	if tag == "" {
+		return ""
+	}
+	inner := html[open+gt+1:]
+	closing := "</" + strings.ToLower(tag) + ">"
+	k := strings.Index(strings.ToLower(inner), closing)
+	if k < 0 {
+		return ""
+	}
+	return stripTags(inner[:k])
 }
 
 // exchangeTicket 用已有 CAS 会话换超星的 service ticket
@@ -213,8 +245,8 @@ func verifySite(c *Client, t Target) (chapters int, size int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	if strings.Contains(finalURL, "/logout") || strings.Contains(finalURL, "passport") {
-		return 0, len(body), fmt.Errorf("会话无效（被踢到 %s）", truncate(finalURL, 80))
+	if sessionExpired(finalURL) {
+		return 0, len(body), fmt.Errorf("会话无效（被重定向到 %s），请重新执行 hsc login", truncate(finalURL, 80))
 	}
-	return strings.Count(string(body), "toOld("), len(body), nil
+	return len(parseChapterIDs(string(body))), len(body), nil
 }

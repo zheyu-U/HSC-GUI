@@ -57,10 +57,31 @@ func TestGUILLMDefaults(t *testing.T) {
 	}
 
 	cfg.LLM.APIKey = ""
+	cfg.LLM.BaseURL = "https://api.deepseek.com"
+	cfg.LLM.Model = "deepseek-flash"
+	if base, model := guiLLMDefaults(cfg); base != guiDefaultLLMBaseURL || model != guiDefaultLLMModel {
+		t.Fatalf("新上游默认值应显示为 GUI 的 DeepSeek 地址，got %q / %q", base, model)
+	}
+
 	cfg.LLM.BaseURL = "https://api.example.com/v1"
 	cfg.LLM.Model = "my-model"
 	if base, model := guiLLMDefaults(cfg); base != "https://api.example.com/v1" || model != "my-model" {
 		t.Fatalf("自定义配置不该被改，got %q / %q", base, model)
+	}
+}
+
+func TestValidateQuizCourseChecksClass(t *testing.T) {
+	useTempState(t)
+	target := Target{CourseID: "1000", ClazzID: "2002"}
+	writeTestJSON(t, "course.json", CourseSnapshot{Target: target})
+	writeTestJSON(t, "scan.json", ScanResult{CourseID: target.CourseID, Rows: []ScanRow{{WorkID: "w1"}}})
+	quizzes := []Quiz{{Work: WorkPoint{WorkID: "w1"}, PageURL: "https://example.test/work?courseId=1000&clazzId=2001"}}
+	if err := validateQuizCourse(target, quizzes, -1); err == nil {
+		t.Fatal("作业 ID 相同时也应拒绝使用另一教学班的题目交卷")
+	}
+	quizzes[0].PageURL = "https://example.test/work?courseId=1000&clazzId=2002"
+	if err := validateQuizCourse(target, quizzes, -1); err != nil {
+		t.Fatalf("当前教学班的题目应有效: %v", err)
 	}
 }
 
@@ -295,10 +316,10 @@ func TestSolveQuizzesValidation(t *testing.T) {
 func TestQuizStatusFromTitle(t *testing.T) {
 	cases := map[string]string{
 		"查看已批阅作业": "已批阅",
-		"查看作业":   "已提交",
-		"做作业":    "可作答",
-		"500":    "未知",
-		"":       "未知",
+		"查看作业":    "已提交",
+		"做作业":     "可作答",
+		"500":     "未知",
+		"":        "未知",
 	}
 	for title, want := range cases {
 		if got := quizStatusFromTitle(title); got != want {

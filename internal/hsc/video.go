@@ -1,6 +1,7 @@
 package hsc
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -24,6 +25,33 @@ type videoStatus struct {
 	RT        float64 `json:"rt"`
 }
 
+// notReadyError 表示平台尚未处理完视频，稍后重试可能恢复。
+// 取值来自播放器 /ananas/modules/video/index.js 的 switch(status)：
+// converting 转码中、transfer 传输中、waiting 排队等待。
+type notReadyError struct{ Status string }
+
+func (e *notReadyError) Error() string {
+	switch e.Status {
+	case "converting":
+		return "视频转码中（converting）"
+	case "transfer":
+		return "视频传输中（transfer）"
+	case "waiting":
+		return "视频等待转码（waiting）"
+	}
+	return "视频尚未就绪（" + e.Status + "）"
+}
+
+// videoNotReady 判断 status 是否属于「平台尚未处理完成」。
+// 其余取值里只有 success 可以直接播放，failed 是永久失败。
+func videoNotReady(status string) bool {
+	switch status {
+	case "converting", "transfer", "waiting":
+		return true
+	}
+	return false
+}
+
 // videoMeta 取视频状态（dtoken / reportUrl / duration）
 func videoMeta(c *Client, v VideoPoint) (*videoStatus, error) {
 	u := fmt.Sprintf("%s/ananas/status/%s?k=1731&flag=normal&ro=0", smartOrigin, v.ObjectID)
@@ -37,13 +65,20 @@ func videoMeta(c *Client, v VideoPoint) (*videoStatus, error) {
 	}
 	var st videoStatus
 	if err := json.Unmarshal([]byte(text), &st); err != nil {
-		return nil, fmt.Errorf("解析 status 失败: %w (%s)", err, truncate(text, 80))
+		return nil, fmt.Errorf("解析上报状态失败：平台返回的内容不是有效的 JSON")
 	}
 	if st.Status != "success" {
-		return nil, fmt.Errorf("status 返回 %q", st.Status)
+		if videoNotReady(st.Status) {
+			return nil, &notReadyError{Status: st.Status}
+		}
+		return nil, fmt.Errorf("上报状态返回 %q", st.Status)
 	}
 	return &st, nil
 }
+
+// maxPlaySpeed 既是默认倍速也是上限：服务端对 rt_d 的课不校验真实流逝时间，
+// 实测 10 倍稳定，再高没验证过，就不放开。
+const maxPlaySpeed = 10.0
 
 // courseRT 从 otherInfo 里读限速标记：rt_d → 0.9，rt_1 → 1
 // speedSummary 课程级摘要，如「全部支持倍速」「13 个限 1 倍速」
@@ -85,7 +120,7 @@ func report(c *Client, t Target, v VideoPoint, st *videoStatus, playingTime, cli
 	durMs := int64(math.Round(st.Duration * 1000))
 	uid := c.Jar.UID()
 	if uid == "" {
-		return false, fmt.Errorf("cookie 里没有 _uid，无法签名（重新登录）")
+		return false, fmt.Errorf("登录态缺少 _uid，请重新执行 hsc login")
 	}
 	sign := md5Hex(fmt.Sprintf("[%s][%s][%s][%s][%d][%s][%d][%s]",
 		t.ClazzID, uid, v.JobID, v.ObjectID, playingMs, logSalt, durMs, fmtClip(clipTime)))
@@ -115,7 +150,7 @@ func report(c *Client, t Target, v VideoPoint, st *videoStatus, playingTime, cli
 		base = defaultReportURL
 	}
 	if base == "" {
-		return false, fmt.Errorf("拿不到 reportUrl（status 和 mArg.defaults 都没有）")
+		return false, fmt.Errorf("未获取到 reportUrl（status 与 mArg.defaults 均为空），请重新执行 hsc play --objectid=<id>")
 	}
 	u := base + "/" + st.DToken + "?" + q
 	_, _, body, err := c.Follow(u, map[string]string{
@@ -130,7 +165,7 @@ func report(c *Client, t Target, v VideoPoint, st *videoStatus, playingTime, cli
 	}
 	_ = json.Unmarshal(body, &out)
 	if debugReport {
-		logf("  返回 %s", truncate(string(body), 200))
+		logf("返回 %s", truncate(string(body), 200))
 	}
 	return out.IsPassed, nil
 }
@@ -167,17 +202,22 @@ func playTimeSeconds(v VideoPoint) float64 {
 
 // playOne 把一个视频刷到通过
 func playOne(c *Client, t Target, v VideoPoint, speed float64, tickSec float64, dry bool, debug bool) error {
-	// 先拉一次最新参数：otherInfo/attDurationEnc/playTime 都可能已经变了
+	// dry 只是预演，不需刷新参数或查询状态，否则每个视频会发出两次无效请求
+	if dry {
+		logf("(dry-run，不实际上报)")
+		return nil
+	}
+	// 先获取一次最新参数：otherInfo/attDurationEnc/playTime 都可能已经变化
 	// HSC_SKIP_REFRESH=1 可跳过（仅用于调试/测试）
 	skipRefresh := os.Getenv("HSC_SKIP_REFRESH") != ""
 	if !skipRefresh {
 		if fresh, err := refreshedVideo(c, t, v); err == nil {
 			if fresh.PlayTime != v.PlayTime || fresh.OtherInfo != v.OtherInfo {
-				logf("  参数已更新 playTime %.0f -> %.0f", v.PlayTime, fresh.PlayTime)
+				logf("参数已更新 playTime %.0f -> %.0f", v.PlayTime, fresh.PlayTime)
 			}
 			v = fresh
 			if v.IsPassed {
-				logf("  服务端标记已通过，跳过")
+				logf("服务端标记已通过，跳过")
 				return nil
 			}
 		}
@@ -189,32 +229,27 @@ func playOne(c *Client, t Target, v VideoPoint, speed float64, tickSec float64, 
 	rt := courseRT(v.OtherInfo)
 	dur := st.Duration
 	if dur <= 0 {
-		return fmt.Errorf("时长异常: %v", dur)
+		return fmt.Errorf("任务点时长异常：%v", dur)
 	}
 	target := dur - 2
 	if rt < 1 {
 		// 不限速：按倍速推进
 		target = dur - 2
 	}
-	limitTag := "支持倍速"
+	tag := green("支持倍速")
 	if speedLimited(v.OtherInfo) {
-		limitTag = "限 1 倍速"
+		tag = yellow("限 1 倍速")
 	}
-	logf("%s  %.0fs  rt=%.2f  %s", truncate(v.Title, 40), dur, rt, limitTag)
+	logf("%s  %s  rt=%.2f  %s", bold(truncate(v.Title, 40)), dim(fmt.Sprintf("%.0fs", dur)), rt, tag)
 
-	// 限速课倍速没用，直接按 1 倍跑，别让用户白等一晚上
+	// 限速课程无法使用倍速，直接按 1 倍速播放，避免用户无效等待
 	if speedLimited(v.OtherInfo) && speed > 1 {
-		logf("  该任务点限 1 倍速，忽略 --speed=%g", speed)
+		logWarn("该任务点限 1 倍速，忽略 --speed=%g", speed)
 		speed = 1
 	}
 	if debug {
-		logf("  %s", describeReport(c, t, v, v.PlayTime, rt))
+		logf("%s", describeReport(c, t, v, v.PlayTime, rt))
 	}
-	if dry {
-		logf("  (dry-run，不实际上报)")
-		return nil
-	}
-
 	// 每次上报推进 speed*tick 秒，两次上报之间等 tick 秒——这样倍速才和真实节奏成比例。
 	// 循环里不 sleep 的话，服务端会看到「1 秒内前进几百秒」，直接判刷量。
 	if tickSec <= 0 {
@@ -232,6 +267,8 @@ func playOne(c *Client, t Target, v VideoPoint, speed float64, tickSec float64, 
 	if played >= target {
 		played = math.Max(target-step, 0)
 	}
+	lastMark := int(playTimeSeconds(v) / target * 10)
+	progressLog(false, "%s %.0fs/%.0fs", progressBar(played, target, 24), played, dur)
 	for attempt := 0; attempt < 400; attempt++ {
 		played = math.Min(played+step, target)
 		passed, err := report(c, t, v, st, played, dur, rt)
@@ -239,49 +276,63 @@ func playOne(c *Client, t Target, v VideoPoint, speed float64, tickSec float64, 
 			return err
 		}
 		if debug {
-			logf("  上报 %.0f/%.0f -> isPassed=%v", played, dur, passed)
+			logf("上报 %.0f/%.0f -> isPassed=%v", played, dur, passed)
+		}
+		if mark := int(played / target * 10); mark > lastMark {
+			lastMark = mark
+			progressLog(false, "%s %.0fs/%.0fs", progressBar(played, target, 24), played, dur)
 		}
 		if passed {
-			logf("  通过 playingTime=%.0f/%.0f", played, dur)
+			logOK("通过 %s %.0fs/%.0fs", progressBar(played, target, 24), played, dur)
 			return nil
 		}
 		if played >= target {
 			break
 		}
-		sleepSec(tickSec)
+		if attempt < 399 {
+			sleepSec(tickSec)
+		}
 	}
 	// 阶梯补报：95% → 98%，每次换新 dtoken
-	for _, pct := range []float64{0.95, 0.96, 0.97, 0.98} {
+	for i, pct := range []float64{0.95, 0.96, 0.97, 0.98} {
 		if st2, err := videoMeta(c, v); err == nil {
 			st = st2
 		}
 		if passed, err := report(c, t, v, st, dur*pct, dur, rt); err == nil && passed {
-			logf("  补报通过 %.0f%%", pct*100)
+			logOK("补报通过 %.0f%%", pct*100)
 			return nil
 		}
-		sleepSec(math.Max(tickSec/2, 1))
+		if i < 3 {
+			sleepSec(math.Max(tickSec/2, 1))
+		}
 	}
 	// 换 token 再报几次
 	for i := 0; i < 4; i++ {
 		st2, err := videoMeta(c, v)
 		if err != nil {
-			sleepSec(2)
+			if i < 3 {
+				sleepSec(2)
+			}
 			continue
 		}
 		if passed, err := report(c, t, v, st2, dur*0.97, dur, rt); err == nil && passed {
-			logf("  换 token 后通过")
+			logOK("更换 token 后通过")
 			return nil
 		}
-		sleepSec(3)
+		if i < 3 {
+			sleepSec(3)
+		}
 	}
-	return fmt.Errorf("多次上报仍未通过")
+	return fmt.Errorf("多次上报仍未通过，请稍后重新执行 hsc play --objectid=<id>")
 }
 
 // cmdPlay 批量播放
 type playOpts struct {
 	All      bool
 	Speed    float64
+	SpeedSet bool // 用户是否显式传了 --speed，用于区分「默认最高倍速」与「自己指定」
 	Tick     float64
+	Wait     float64 // 转码中视频的首次等待秒数，逐轮翻倍
 	Limit    int
 	ObjectID string
 	Dry      bool
@@ -290,39 +341,42 @@ type playOpts struct {
 }
 
 func cmdPlay(args []string) error {
-	opts := playOpts{All: true, Speed: 1, Tick: 10, Limit: 0}
-	for _, a := range args {
-		switch {
-		case a == "--all":
-			opts.All = true
-		case a == "--dry":
-			opts.Dry = true
-		case a == "--debug":
-			opts.Debug = true
-			debugReport = true
-		case strings.HasPrefix(a, "--id="):
-			opts.ID = atoiOr(strings.TrimPrefix(a, "--id="), 0)
-		case strings.HasPrefix(a, "--speed="):
-			opts.Speed = atofOr(strings.TrimPrefix(a, "--speed="), 1)
-		case strings.HasPrefix(a, "--tick="):
-			opts.Tick = atofOr(strings.TrimPrefix(a, "--tick="), 10)
-		case strings.HasPrefix(a, "--limit="):
-			opts.Limit = atoiOr(strings.TrimPrefix(a, "--limit="), 0)
-		case strings.HasPrefix(a, "--objectid="):
-			opts.ObjectID = strings.TrimPrefix(a, "--objectid=")
-		}
+	// Speed 为 0 表示未指定：支持倍速的任务点按默认最高倍速推进
+	// --all 对 play 是默认行为，不单列分支
+	opts := playOpts{All: true, Tick: 10}
+	opts.Dry = hasFlag(args, "--dry")
+	opts.Debug = hasFlag(args, "--debug")
+	debugReport = opts.Debug
+	opts.ID = intFlag(args, "--id", 0)
+	opts.Speed = floatFlag(args, "--speed", 0)
+	opts.SpeedSet = hasPrefixFlag(args, "--speed=")
+	opts.Tick = floatFlag(args, "--tick", 10)
+	opts.Wait = floatFlag(args, "--wait", 60)
+	if opts.Wait < 0 {
+		opts.Wait = 0
+	}
+	opts.Limit = intFlag(args, "--limit", 0)
+	opts.ObjectID = strFlag(args, "--objectid", "")
+
+	// 未指定就用默认最高倍速；超过上限按上限处理
+	if opts.Speed <= 0 {
+		opts.Speed = maxPlaySpeed
+	}
+	if opts.Speed > maxPlaySpeed {
+		logWarn("倍速 %g 超过上限，按 %g 处理", opts.Speed, maxPlaySpeed)
+		opts.Speed = maxPlaySpeed
 	}
 
 	var snap CourseSnapshot
 	if err := readJSON(statePath("course.json"), &snap); err != nil {
-		return fmt.Errorf("缺少 state/course.json，先执行 hsc course")
+		return fmt.Errorf("缺少课程快照，请先执行 hsc refresh")
 	}
-	// 快照可能是另一门课的（切课后没重抓），拿它去播放会一直报失败
-	if cur, ok := loadTargetIfExists(); ok && snap.Target.CourseID != "" && snap.Target.CourseID != cur.CourseID {
-		return fmt.Errorf("state/course.json 属于另一门课（courseId %s），先执行 hsc course", snap.Target.CourseID)
+	// 快照可能属于另一门课程（切课后未重新抓取），以此播放会持续失败
+	if cur, ok := loadTargetIfExists(); ok && snapshotCourseMismatch(snap.Target.CourseID, cur) {
+		return fmt.Errorf("课程快照属于另一门课（courseId %s），请先执行 hsc refresh", snap.Target.CourseID)
 	}
-	c := newClient(NewJar())
-	if err := loadSession(c); err != nil {
+	c, err := sessionClient()
+	if err != nil {
 		return err
 	}
 	if opts.ID > 0 {
@@ -356,27 +410,154 @@ func cmdPlay(args []string) error {
 		}
 	}
 	logf("待处理 %d 个，合计 %.2f 小时", len(todo), float64(totalMin)/3600)
-	if limitedTodo == 0 {
-		logf("倍速：这些任务点都支持")
-	} else if limitedTodo == len(todo) {
-		logf("倍速：全部限 1 倍速，--speed 不生效")
-	} else {
-		logf("倍速：%d 个限 1 倍速（按 1 倍播），%d 个支持", limitedTodo, len(todo)-limitedTodo)
+	switch {
+	case limitedTodo == 0:
+		// 未指定 --speed 时说「按 N 倍推进」，不暗示用户传过参数
+		logOK("倍速：按 %g 倍推进", opts.Speed)
+	case limitedTodo == len(todo):
+		// 全部限速时不要提默认倍速，那组数字对这门课没有意义
+		if opts.SpeedSet {
+			logWarn("倍速：该课程限 1 倍速，--speed=%g 不生效", opts.Speed)
+		} else {
+			logWarn("倍速：该课程限 1 倍速")
+		}
+	default:
+		logWarn("倍速：%d 个限 1 倍速，%d 个按 %g 倍推进", limitedTodo, len(todo)-limitedTodo, opts.Speed)
 	}
-	if limitedTodo > 0 && opts.Speed > 1 {
-		logf("--speed=%g 只对支持倍速的任务点生效", opts.Speed)
+	// 混合场景已在上一行说明各有多少个，不再补充 --speed 的适用范围
+
+	ok, fail, retried, relogins := 0, 0, 0, 0
+	reloginFailed := false
+	var fails []string
+	var deferred []VideoPoint
+
+	deferNotReady := func(v VideoPoint, nre *notReadyError) {
+		// 平台仍在转码，暂排到队尾，待其余视频处理完成后再重试
+		logWarn("%v，待其余视频处理完成后重试", nre)
+		deferred = append(deferred, v)
 	}
 
-	ok, fail := 0, 0
-	for i, v := range todo {
-		logf("[%d/%d]", i+1, len(todo))
-		if err := playOne(c, snap.Target, v, opts.Speed, opts.Tick, opts.Dry, opts.Debug); err != nil {
-			logf("  失败: %v", err)
+	handle := func(v VideoPoint) {
+		err := playOne(c, snap.Target, v, opts.Speed, opts.Tick, opts.Dry, opts.Debug)
+		if err != nil && !opts.Dry {
+			var nre *notReadyError
+			if errors.As(err, &nre) {
+				deferNotReady(v, nre)
+				return
+			}
+			switch {
+			case shouldRelogin(err) && relogins < maxRelogins:
+				// 会话中途失效时，上报会被静默拒绝，表现为本视频始终不通过。
+				// 用本地凭据重新登录一次后重试，避免整晚运行全部失败。
+				logWarn("处理未通过（%s），尝试自动重新登录后重试", truncate(err.Error(), 60))
+				if rerr := autoRelogin(c); rerr != nil {
+					logErr("自动重新登录未成功：%v", rerr)
+					logDim("本次运行不再尝试自动登录，请手动执行 hsc login 后重新运行")
+					// 锁住重登次数：否则后续每个视频都会再触发一次登录，
+					// 卡在动态验证码时会反复发码
+					relogins = maxRelogins
+					reloginFailed = true
+				} else {
+					relogins++
+					logOK("已重新登录，继续处理")
+					err = playOne(c, snap.Target, v, opts.Speed, opts.Tick, opts.Dry, opts.Debug)
+				}
+			case playErrRetryable(err):
+				// 可能是瞬时抖动或 dtoken 失效，等待两秒后重试一次再决定是否记为失败
+				logWarn("失败：%v；两秒后重试一次", err)
+				sleepSec(2)
+				retried++
+				err = playOne(c, snap.Target, v, opts.Speed, opts.Tick, opts.Dry, opts.Debug)
+			}
+			// 重试或续登之后才遇到转码状态，同样排到队尾
+			if errors.As(err, &nre) {
+				deferNotReady(v, nre)
+				return
+			}
+		}
+		if err != nil {
+			logErr("失败：%v", err)
+			fails = append(fails, fmt.Sprintf("%s  %s  %v", v.ObjectID, truncate(v.Title, 24), err))
 			fail++
-			continue
+			return
 		}
 		ok++
 	}
-	logf("完成：成功 %d，失败 %d", ok, fail)
+
+	for i, v := range todo {
+		logf("[%d/%d] %s", i+1, len(todo), truncate(v.Title, 28))
+		handle(v)
+	}
+
+	// 转码中的视频排到队尾：待其余视频全部处理完成后再重试。
+	// 平台转码通常需要数分钟，间隔从 opts.Wait 起逐轮翻倍，共 notReadyRounds 轮。
+	wait := opts.Wait
+	for round := 1; round <= notReadyRounds && len(deferred) > 0 && wait > 0; round++ {
+		logf("%d 个视频尚未就绪，等待 %.0f 秒后重试（%d/%d）", len(deferred), wait, round, notReadyRounds)
+		sleepSec(wait)
+		batch := deferred
+		deferred = nil
+		for i, v := range batch {
+			logf("[重试 %d/%d] %s", i+1, len(batch), truncate(v.Title, 28))
+			handle(v)
+		}
+		wait *= 2
+	}
+	for _, v := range deferred {
+		msg := "视频转码中，等待后仍未就绪，稍后重新执行 hsc play"
+		logErr("失败：%s", msg)
+		fails = append(fails, fmt.Sprintf("%s  %s  %s", v.ObjectID, truncate(v.Title, 24), msg))
+		fail++
+	}
+	switch {
+	case opts.Dry:
+		// 预演不计成功，也不该说重试
+		logf("预演完成：%d 个视频，未实际播放", ok+fail)
+	case reloginFailed:
+		logf("完成：成功 %d，失败 %d（重试 %d 次，自动登录失败，请手动执行 hsc login）", ok, fail, retried)
+	case retried > 0 || relogins > 0:
+		logf("完成：成功 %d，失败 %d（重试 %d 次，重新登录 %d 次）", ok, fail, retried, relogins)
+	default:
+		logf("完成：成功 %d，失败 %d", ok, fail)
+	}
+	if len(fails) > 0 {
+		logFailList("失败明细", fails, 10)
+		logDim("可按 objectId 单独复查：hsc play --objectid=<id> --debug")
+	}
 	return nil
+}
+
+// shouldRelogin 判断这次失败是否值得用重新登录来排除。
+// 实测会话失效时状态接口仍会返回视频参数，但每次上报都被静默拒绝，
+// 最终表现为「多次上报仍未通过」，所以这条也要算进来。
+func shouldRelogin(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return isSessionLost(err) || strings.Contains(s, "多次上报仍未通过")
+}
+
+// maxRelogins 单次运行内允许的自动重登次数。
+// 平台对短时间内反复登录会做风控，所以只续一次。
+const maxRelogins = 1
+
+// notReadyRounds 等待转码的视频最多重试的轮数；每轮等待秒数翻倍。
+const notReadyRounds = 3
+
+// playErrRetryable 判断播放错误是否值得自动重试。
+// 会话失效、登录态缺失、任务点不存在这类问题重试也不会变好，直接记为失败。
+func playErrRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	for _, fatal := range []string{
+		"会话", "登录", "未找到 objectId", "reportUrl", "缺少课程快照", "时长异常",
+	} {
+		if strings.Contains(s, fatal) {
+			return false
+		}
+	}
+	return true
 }

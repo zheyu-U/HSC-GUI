@@ -292,11 +292,16 @@ const lastDebugMessage = computed(() => {
   }
   return debugLog.value[debugLog.value.length - 1].message
 })
-const currentCourseID = computed(() => {
-  if (!courseDetail.value || !courseDetail.value.target) {
-    return ''
+const coursesWithMultipleClasses = computed(() => {
+  const seen = new Set()
+  const multiple = new Set()
+  for (const item of courseList.value) {
+    if (seen.has(item.courseId)) {
+      multiple.add(item.courseId)
+    }
+    seen.add(item.courseId)
   }
-  return courseDetail.value.target.courseId || ''
+  return multiple
 })
 const videosByChapter = computed(() => {
   const map = {}
@@ -558,7 +563,7 @@ async function repairInvalidSession() {
   sessionRepairing.value = true
   try {
     const res = await CheckSession()
-    if (res && !res.ok && /会话无效|被踢到|未登录|登录态/.test(res.message || '')) {
+    if (res && !res.ok && /会话(?:无效|已失效)|被踢到|未登录|登录态(?:无效|已失效|缺失)/.test(res.message || '')) {
       try {
         session.value = await ClearLocalSession()
       } catch (e) {
@@ -581,7 +586,11 @@ async function repairInvalidSession() {
 // API 报登录态失效时统一提示并回登录页；解析类错误先确认会话是否真的失效。
 async function handleActionError(e, prefix) {
   const message = friendly(e)
-  if (isAuthError(message)) {
+  if (looksLikeParseError(message)) {
+    if (await repairInvalidSession()) {
+      return
+    }
+  } else if (isAuthError(message)) {
     if (await repairInvalidSession()) {
       return
     }
@@ -590,20 +599,18 @@ async function handleActionError(e, prefix) {
     setNotice('登录态已失效，请重新登录', 'error')
     return
   }
-  if (looksLikeParseError(message) && await repairInvalidSession()) {
-    return
-  }
   setNotice(prefix ? prefix + '：' + message : message, 'error')
 }
 
 // 页内错误区：登录态失效统一跳登录页，其他错误写回调用方自己的错误状态。
 async function handleInlineError(e, apply) {
   const message = friendly(e)
-  if (isAuthError(message)) {
+  if (looksLikeParseError(message)) {
+    if (await repairInvalidSession()) {
+      return
+    }
+  } else if (isAuthError(message)) {
     await handleActionError(e)
-    return
-  }
-  if (looksLikeParseError(message) && await repairInvalidSession()) {
     return
   }
   apply(message)
@@ -820,7 +827,7 @@ async function openCourseRow(item) {
   if (!item || courseBusy.value || courseLoading.value) {
     return
   }
-  if (isCurrent(item) && hasCourse.value) {
+  if (isCurrent(item) && hasCourse.value && !courseDetail.value.stale && courseDetail.value.docScanned) {
     showPage('coursehome')
     return
   }
@@ -1105,8 +1112,15 @@ async function submitPassword() {
 }
 
 async function checkSession() {
+  if (checkBusy.value) {
+    return
+  }
   checkBusy.value = true
   checkMessage.value = ''
+  const loading = '正在从云端检查登录态…'
+  if (!cloudLoading.value) {
+    cloudLoading.value = loading
+  }
   try {
     const res = await CheckSession()
     checkMessage.value = res.message
@@ -1114,6 +1128,9 @@ async function checkSession() {
     checkMessage.value = friendly(e)
   } finally {
     checkBusy.value = false
+    if (cloudLoading.value === loading) {
+      cloudLoading.value = ''
+    }
     refreshDebug()
   }
 }
@@ -1278,7 +1295,8 @@ async function refreshCourse() {
 }
 
 function isCurrent(course) {
-  return currentCourseID.value && course.courseId === currentCourseID.value
+  const target = courseDetail.value?.target
+  return target && course.courseId === target.courseId && course.clazzId === target.clazzId
 }
 
 async function startPlay(objectID) {
@@ -1363,7 +1381,7 @@ function onPlayEvent(ev) {
     return
   }
   playState.value = ev
-  if (ev.state === 'starting' || ev.state === 'video' || ev.state === 'progress') {
+  if (['starting', 'video', 'progress', 'waiting'].includes(ev.state)) {
     playRunning.value = true
   }
   if (ev.state === 'passed' || ev.state === 'skipped' || ev.state === 'failed') {
@@ -1371,7 +1389,7 @@ function onPlayEvent(ev) {
   }
   if (ev.state === 'failed') {
     markVideoFailed(ev.objectId)
-    setNotice('未通过：' + (ev.title || '这个任务点') + '；标记为失败，可以稍微降低倍速再试', 'error')
+    setNotice(ev.message || '未通过：' + (ev.title || '这个任务点') + '，可以重试', 'error')
   }
   if (ev.state === 'passed') {
     clearVideoFailed(ev.objectId)
@@ -1427,7 +1445,7 @@ async function scanDocs() {
   }
 }
 
-// 完成未完成文档：批量提交给平台，回来后按完成前后的未完成数量给结果，别把“一个都没完成”说成成功
+// 按上游确认的统计显示完成结果，列表使用刷新后的平台状态。
 async function completeDocs() {
   if (playRunning.value) {
     sayPlaying()
@@ -1851,7 +1869,8 @@ onUnmounted(() => {
 
       <div class="bar-right">
         <button v-if="playRunning" class="playback-chip" @click="openPlayback">
-          正在播放<span v-if="playbackPercent"> {{ playbackPercent }}%</span>
+          <template v-if="playState.state === 'waiting'">等待视频就绪</template>
+          <template v-else>正在播放<span v-if="playbackPercent"> {{ playbackPercent }}%</span></template>
         </button>
         <template v-if="loggedIn">
           <div class="user-menu" @click.stop>
@@ -2052,7 +2071,7 @@ onUnmounted(() => {
           <div v-if="courseList.length" class="course-list">
             <button
               v-for="item in courseList"
-              :key="item.courseId"
+              :key="item.courseId + ':' + item.clazzId"
               class="course-row"
               :class="{'play-blocked': playRunning}"
               :aria-disabled="playRunning || null"
@@ -2062,7 +2081,7 @@ onUnmounted(() => {
             >
               <span class="course-index">{{ item.index }}</span>
               <span class="course-name">{{ item.name || '未命名课程' }}</span>
-              <span class="course-teacher">{{ item.teacher }}</span>
+              <span class="course-teacher">{{ item.teacher }}<template v-if="item.clazzId && coursesWithMultipleClasses.has(item.courseId)">{{ item.teacher ? ' · ' : '' }}班级 {{ item.clazzId.slice(-4) }}</template></span>
               <svg class="course-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
             </button>
           </div>
@@ -2091,7 +2110,7 @@ onUnmounted(() => {
           <p v-if="courseError" class="inline-error">{{ courseError }}</p>
 
           <template v-if="hasCourse">
-            <p v-if="courseDetail.stale" class="warn-text">缓存属于另一门课，点“重新抓取课程结构”刷新。</p>
+            <p v-if="courseDetail.stale" class="warn-text">缓存属于另一门课或教学班，请重新抓取课程结构。</p>
 
             <div class="block-head">
               <div class="block-head-text">
@@ -2226,7 +2245,7 @@ onUnmounted(() => {
                     <div class="play-fill" :style="{width: playbackPercent + '%'}"></div>
                   </div>
                 </div>
-                <p v-else class="hint">点「播放未完成」一次播完，也可以单条播；限速点默认按 1 倍，规则见「播放设置」。</p>
+                <p v-else class="hint">可连续播放未完成的视频，也可以单条播放。</p>
               </section>
 
               <div class="list-head">
@@ -2327,7 +2346,7 @@ onUnmounted(() => {
         <template v-if="page === 'coursehome' && courseTab === 'quiz' && hasCourse">
           <p v-if="quizError" class="inline-error">{{ quizError }}</p>
           <p class="hint">{{ quizOverview ? quizOverview.message : '正在读取作业与测验...' }}</p>
-          <p class="hint ai-hint">「自动答题」是把题目交给 AI 模型（DeepSeek）作答，答案只保存在本机；交卷仍要你自己确认。</p>
+          <p class="hint ai-hint">「自动答题」把题目交给 AI 模型（DeepSeek）作答，答案保存在本机。手动交卷需要确认。</p>
 
           <div class="quiz-tools actions">
             <button @click="toggleQuizPeek" :disabled="quizPeekBusy">
@@ -2589,18 +2608,17 @@ onUnmounted(() => {
             </section>
             <section>
               <h3>视频播放</h3>
-              <p>「播放未完成」一次播完剩余任务点；播放中主按钮变成「停止播放」，其他操作会先提示停播。</p>
-              <p>齿轮进「播放设置」：倍速 1–25，上报间隔 1–30 秒（默认 10）。间隔只影响上报频率，总用时 = 视频时长 / 倍速。</p>
-              <p>限速课也会按设置的倍速播放；平台可能不判定通过，必要时手动补看最后部分或降速重试。</p>
+              <p>「播放未完成」会依次播放剩余视频。转码中的视频会等其他视频处理后再重试，等待时也可以停止播放。</p>
+              <p>在「播放设置」里调整倍速和上报间隔。限速课也按设置的倍速播放。</p>
             </section>
             <section>
               <h3>文档任务</h3>
-              <p>先扫描附件，再「完成未完成文档」。结果按完成前后的数量给出，没完成的可以重新扫描再试。</p>
+              <p>先扫描附件，再点「完成未完成文档」。完成数以平台确认为准，列表没更新时可稍后重新扫描。</p>
             </section>
             <section>
               <h3>作业与测验</h3>
-              <p>进块会自动扫描附件、抓取未提交的题目；「刷新」从云端重抓。答题和交卷会真实提交，交卷前有确认。</p>
-              <p>「自动答题」是把题目交给 AI 模型（默认 DeepSeek）作答，答案只存在本机；交卷仍要你自己确认。</p>
+              <p>进入作业与测验后，会按需扫描附件和抓取未提交的题目。点「刷新」可以重新取数。</p>
+              <p>「自动答题」把题目交给 AI 模型（默认 DeepSeek）作答，答案保存在本机。手动交卷需要确认，在测验设置开启「答完直接交卷」后，答完会自动提交。</p>
             </section>
             <section>
               <h3>常见问题</h3>

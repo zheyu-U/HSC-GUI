@@ -38,9 +38,9 @@ const defaultConfigTOML = `# hsc 配置
 [llm]
 # 改成 true 才会真正调用接口
 enabled = false
-base_url = "https://api.openai.com/v1"
+base_url = "https://api.deepseek.com"
 api_key = ""
-model = "gpt-4o-mini"
+model = "deepseek-flash"
 temperature = 0.2
 max_tokens = 4096
 timeout_seconds = 60
@@ -78,13 +78,13 @@ func loadConfig() (*Config, bool, error) {
 	}
 	var c Config
 	if _, err := toml.DecodeFile(configPath(), &c); err != nil {
-		return nil, created, fmt.Errorf("state/%s 解析失败: %w", configName, err)
+		return nil, created, fmt.Errorf("state/%s 解析失败：%w", configName, err)
 	}
 	if c.LLM.BaseURL == "" {
-		c.LLM.BaseURL = "https://api.openai.com/v1"
+		c.LLM.BaseURL = "https://api.deepseek.com"
 	}
 	if c.LLM.Model == "" {
-		c.LLM.Model = "gpt-4o-mini"
+		c.LLM.Model = "deepseek-flash"
 	}
 	if c.LLM.MaxTokens <= 0 {
 		c.LLM.MaxTokens = 4096
@@ -115,7 +115,7 @@ func cmdConfig(args []string) error {
 		if err := os.WriteFile(configPath(), []byte(defaultConfigTOML), 0o600); err != nil {
 			return err
 		}
-		fmt.Printf("已生成 %s\n", configPath())
+		outf("已生成 %s", configPath())
 		return nil
 	case "show", "":
 		c, created, err := loadConfig()
@@ -123,26 +123,29 @@ func cmdConfig(args []string) error {
 			return err
 		}
 		if created {
-			fmt.Printf("首次运行，已生成默认配置 %s\n\n", configPath())
+			outf("首次运行，已生成默认配置 %s", configPath())
+			fmt.Println()
 		}
-		fmt.Printf("配置文件: %s\n\n", configPath())
+		outf("配置文件: %s", configPath())
+		fmt.Println()
 		fmt.Println("[llm]")
-		fmt.Printf("  enabled   = %v\n", c.LLM.Enabled)
-		fmt.Printf("  base_url  = %s\n", c.LLM.BaseURL)
-		fmt.Printf("  api_key   = %s\n", maskKey(c.LLM.APIKey))
-		fmt.Printf("  model     = %s\n", c.LLM.Model)
-		fmt.Printf("  temperature = %.2f\n", c.LLM.Temperature)
-		fmt.Printf("  max_tokens  = %d\n", c.LLM.MaxTokens)
+		fmt.Printf("enabled   = %v\n", c.LLM.Enabled)
+		fmt.Printf("base_url  = %s\n", c.LLM.BaseURL)
+		fmt.Printf("api_key   = %s\n", maskKey(c.LLM.APIKey))
+		fmt.Printf("model     = %s\n", c.LLM.Model)
+		fmt.Printf("temperature = %.2f\n", c.LLM.Temperature)
+		fmt.Printf("max_tokens  = %d\n", c.LLM.MaxTokens)
 		fmt.Println("\n[quiz]")
-		fmt.Printf("  auto_submit = %v\n", c.Quiz.AutoSubmit)
-		fmt.Printf("  types       = %s\n", strings.Join(c.Quiz.Types, ", "))
-		fmt.Printf("  delay_ms    = %d\n", c.Quiz.DelayMs)
+		fmt.Printf("auto_submit = %v\n", c.Quiz.AutoSubmit)
+		fmt.Printf("types       = %s\n", strings.Join(c.Quiz.Types, ", "))
+		fmt.Printf("delay_ms    = %d\n", c.Quiz.DelayMs)
 		if !c.LLM.Enabled || c.LLM.APIKey == "" {
-			fmt.Println("\n自动答题未启用：把 [llm] 里的 enabled 改成 true 并填好 api_key")
+			fmt.Println()
+			outln("自动答题未启用：将 [llm] 中的 enabled 设为 true 并填写 api_key")
 		}
 		return nil
 	default:
-		return fmt.Errorf("未知子命令 %q，可用: show / init / new", sub)
+		return fmt.Errorf("未知子命令 %q，可用 show / init / new", sub)
 	}
 }
 
@@ -155,4 +158,20 @@ func maskKey(k string) string {
 		return "****"
 	}
 	return string(r[:4]) + "****" + string(r[len(r)-4:])
+}
+
+// llmConfigHint 自动答题未配置时的指引：给出现成的配置片段与文件位置
+func llmConfigHint() string {
+	lines := []string{
+		"在 " + configPath() + " 中按以下内容填写后重试：",
+		"",
+		"  [llm]",
+		"  enabled  = true",
+		"  base_url = \"https://api.deepseek.com\"",
+		"  api_key  = \"sk-...\"",
+		"  model    = \"deepseek-flash\"",
+		"",
+		"任何兼容 OpenAI 接口的服务均可使用；执行 hsc config 可查看当前值与文件位置。",
+	}
+	return strings.Join(lines, "\n")
 }

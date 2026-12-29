@@ -1,6 +1,5 @@
 package hsc
 import (
-	"fmt"
 	"os"
 )
 
@@ -9,19 +8,14 @@ import (
 //	hsc logout         只清登录态（cookie），保留加密凭据
 //	hsc logout --all   连凭据一起清掉（等于彻底登出 + 忘掉账号）
 func cmdLogout(args []string) error {
-	all := false
-	for _, a := range args {
-		if a == "--all" || a == "-a" {
-			all = true
-		}
-	}
+	all := hasFlag(args, "--all")
 
 	// ① 有会话的话，顺带通知 CAS 注销（失败不影响本地清理）
 	jar := NewJar()
 	if err := jar.Load(); err == nil && jar.Count() > 0 {
 		c := newClient(jar)
 		if resp, _, _, err := c.Follow(casURL+"/logout", nil); err == nil {
-			fmt.Printf("已注销 CAS 会话 (HTTP %d)\n", resp.StatusCode)
+			outf("已注销 CAS 会话（HTTP %d）", resp.StatusCode)
 		}
 	}
 
@@ -46,12 +40,13 @@ func cmdLogout(args []string) error {
 	}
 
 	if len(removed) == 0 {
-		fmt.Println("无登录态可清除")
+		outln("无登录态可清除")
 		return nil
 	}
-	fmt.Println("已清除: " + joinStrings(removed, ", "))
+	msg := "已清除：" + joinStrings(removed, "、")
 	if !all {
-		fmt.Println("凭据保留，下次 login-pw 可直接用；要一并删除用 --all")
+		msg += "；凭据保留，如需清除请加 --all"
 	}
+	outln(msg)
 	return nil
 }

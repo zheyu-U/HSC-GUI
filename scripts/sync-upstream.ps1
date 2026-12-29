@@ -6,11 +6,12 @@
 # - 不改上游文件逻辑：GUI 适配集中在 internal/hsc/gui.go，重跑本脚本不会覆盖它
 #
 # 用法
-#   pwsh -File scripts/sync-upstream.ps1                # 下载 main 并同步
-#   pwsh -File scripts/sync-upstream.ps1 -NoFetch       # 复用 .cache/upstream 里已解压的源码
-#   pwsh -File scripts/sync-upstream.ps1 -Ref <分支|标签>
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\sync-upstream.ps1
+#   -NoFetch                         # 复用当前 Ref 已解压的缓存
+#   -Ref main                        # 同步开发分支
+#   -Ref refs/tags/v1.6.0             # 同步指定标签（默认）
 #
-# 白名单（27 个 .go 文件）
+# 白名单（32 个 .go 文件）
 # 登录（13 个）：config.go httpc.go jar.go jar_uid.go util.go session.go
 #   creds.go cred_cmd.go cas.go rsa512.go captcha.go login_cmd.go logout.go
 # 课程与任务点（8 个）：courses.go course.go init_cmd.go args.go parallel.go
@@ -19,6 +20,8 @@
 #   quiz_peek.go config_toml.go
 #   quiz.go 只用于抓题浏览；其余 5 个服务于自动答题与 state/config.toml，
 #   编排在 internal/hsc/quiz_auto.go，重跑本脚本不会覆盖它
+# 1.6.0 的共用依赖（5 个）：flags.go、color.go、color_other.go、color_windows.go、
+#   study_progress.go（选课与新版任务命令依赖这些文件）
 # 数据
 #   go/data/captcha-model.json -> internal/hsc/data/captcha-model.json
 #
@@ -27,18 +30,19 @@
 # - 上游 *_cmd.go 里的打印文案由 gui.go 的编排替换成事件，不改上游逻辑
 
 param(
-    [string]$Ref = "main",
+    [string]$Ref = "refs/tags/v1.6.0",
     [string]$Repo = "xcdoge/hust-smartcourse-cli",
     [switch]$NoFetch
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $root = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $root "internal\hsc"
 $cacheRoot = Join-Path $root ".cache\upstream"
 $srcRoot = Join-Path $cacheRoot "src"
+$refKey = $Ref -replace '[^A-Za-z0-9._-]', '_'
+if ($Ref -ne "main") { $srcRoot = Join-Path $cacheRoot "src-$refKey" }
 
 $whitelist = @(
     "config.go", "httpc.go", "jar.go", "jar_uid.go", "util.go", "session.go",
@@ -47,17 +51,37 @@ $whitelist = @(
     "courses.go", "course.go", "init_cmd.go", "args.go", "parallel.go",
     "scan_doc.go", "video.go", "video_refresh.go", "quiz.go",
     "quiz_solve.go", "quiz_llm.go", "quiz_bank.go", "quiz_peek.go",
-    "config_toml.go"
+    "config_toml.go",
+    "flags.go", "color.go", "color_other.go", "color_windows.go", "study_progress.go"
 )
 $dataFiles = @("captcha-model.json")
 
 if (-not $NoFetch) {
-    if (Test-Path $srcRoot) { Remove-Item -LiteralPath $srcRoot -Recurse -Force }
-    New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
-    $tarball = Join-Path $cacheRoot "hust-smartcourse-cli-$Ref.tar.gz"
-    $url = "https://codeload.github.com/$Repo/tar.gz/refs/heads/$Ref"
+    New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
+    $tarball = Join-Path $cacheRoot "hust-smartcourse-cli-$refKey.tar.gz"
+    $partial = "$tarball.part"
+    $url = "https://codeload.github.com/$Repo/tar.gz/$Ref"
+    $download = @("--silent", "--show-error", "--fail", "--proto", "=https",
+        "--connect-timeout", "15", "--max-time", "120", "--output", $partial)
+    $proxy = git -C $root config --get-urlmatch http.proxy $url
+    if ($LASTEXITCODE -eq 0 -and $proxy) { $download += @("--proxy", $proxy, "--noproxy", "-") }
     Write-Host "下载上游 tarball: $url"
-    Invoke-WebRequest -Uri $url -OutFile $tarball -UseBasicParsing
+    curl.exe @download $url
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial }
+        throw "下载上游失败，请检查 GitHub 代理连接"
+    }
+    Move-Item -LiteralPath $partial -Destination $tarball -Force
+    if (Test-Path -LiteralPath $srcRoot) {
+        $cachedSource = Get-Item -LiteralPath $srcRoot
+        $resolvedCache = (Resolve-Path -LiteralPath $cacheRoot).Path
+        if (-not $cachedSource.PSIsContainer -or $cachedSource.Parent.FullName -ne $resolvedCache -or
+            ($cachedSource.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "上游源码缓存目录异常: $srcRoot"
+        }
+        Remove-Item -LiteralPath $cachedSource.FullName -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $srcRoot -Force | Out-Null
     Write-Host "解压到: $srcRoot"
     tar -xzf $tarball -C $srcRoot
     if ($LASTEXITCODE -ne 0) { throw "tar 解压失败（exit=$LASTEXITCODE）" }
@@ -73,7 +97,7 @@ New-Item -ItemType Directory -Path $dest -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $dest "data") -Force | Out-Null
 
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-$copied = 0
+$sources = @{}
 foreach ($name in $whitelist) {
     $src = Join-Path $goDir $name
     if (-not (Test-Path $src)) { throw "白名单文件不存在: $name" }
@@ -81,15 +105,18 @@ foreach ($name in $whitelist) {
     if ($text -notmatch "(?m)^package main\s*$") {
         throw "$name 不是 package main，检查上游目录结构"
     }
-    $text = [regex]::Replace($text, "(?m)^package main\s*$", "package hsc", 1)
-    [System.IO.File]::WriteAllText((Join-Path $dest $name), $text, $utf8)
-    $copied++
+    $sources[$name] = [regex]::Replace($text, "(?m)^package main\s*$", "package hsc", 1)
 }
 
 foreach ($name in $dataFiles) {
     $src = Join-Path $goDir "data\$name"
     if (-not (Test-Path $src)) { throw "数据文件不存在: go/data/$name" }
-    Copy-Item -LiteralPath $src -Destination (Join-Path $dest "data\$name") -Force
+}
+foreach ($name in $whitelist) {
+    [System.IO.File]::WriteAllText((Join-Path $dest $name), $sources[$name], $utf8)
+}
+foreach ($name in $dataFiles) {
+    Copy-Item -LiteralPath (Join-Path $goDir "data\$name") -Destination (Join-Path $dest "data\$name") -Force
 }
 
 $refFile = Join-Path $cacheRoot "last-sync.txt"
@@ -97,5 +124,5 @@ New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
 "ref=$Ref`nfetchedAt=$(Get-Date -Format o)`nfiles=$($whitelist.Count)" |
     Set-Content -LiteralPath $refFile -Encoding UTF8
 
-Write-Host "已同步 $copied 个 .go 文件 + $($dataFiles.Count) 个数据文件 -> $dest"
+Write-Host "已同步 $($whitelist.Count) 个 .go 文件 + $($dataFiles.Count) 个数据文件 -> $dest"
 Write-Host "下一步: go build ./internal/hsc"

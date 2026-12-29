@@ -56,7 +56,7 @@
 | ok | boolean | 是否登录成功 |
 | message | string | 结果说明，可直接展示 |
 | credSaved | boolean | 是否已把凭据加密写入 `state/auth/cred.enc.json` |
-| need2fa | boolean | 账号需要企业微信二次验证（本版本不支持自动处理） |
+| need2fa | boolean | 平台要求动态验证码，提示改用扫码登录 |
 
 - 成功后保存凭据，格式与 CLI `hsc cred save` 完全一致
 - 验证码错误或账号密码错误时 `ok=false`，验证码会话作废，前端应重新取验证码
@@ -79,18 +79,17 @@
 
 ### CheckSession() -> CheckResult
 
-用当前 cookie 做一次站点校验；没有课程配置时只确认本地登录态。
+用当前 cookie 做一次站点校验。有课程配置时请求章节页，未选课时请求课程列表。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | ok | boolean | 登录态是否可用 |
 | checked | boolean | 是否真的做了站点校验 |
 | hasTarget | boolean | 是否有课程配置 |
-| chapters | number | 章节页解析出的章节数（做了校验时有效） |
+| chapters | number | 章节页解析出的章节数（已配置课程并通过校验时有效） |
 | message | string | 结果说明，可直接展示 |
 
-- 无课程配置时返回 `checked=false`，提示未做站点校验（对应 CLI `hsc check` 需要 target）
-- 上游实现见 `go/cas.go` 的 `verifySite`
+- 上游校验分别见 `go/cas.go` 的 `verifySite` 和 `go/courses.go` 的 `fetchCourseList`
 
 ### Logout(all) -> LogoutResult
 
@@ -124,23 +123,24 @@
 | refresh | boolean | true 时重新拉取；false 优先用 `state/course/courses.json` 缓存 |
 
 返回 `CourseItem` 数组，字段：`index`、`name`、`teacher`、`courseId`、`clazzId`、`cpi`。
+同一课程的多个教学班分别返回，前端用 `courseId` 和 `clazzId` 共同标识列表行。
 未登录、会话失效、列表为空时 reject，错误文本可直接展示。
 
 ### SelectCourse(index) -> CourseDetail
 
-按列表序号选课：写 `state/course/target.json`，必要时重新抓取课程结构。
-序号对应刚拉取的列表（与 CLI `hsc init <序号>` 一致）；抓取可能需要几秒。
-上游实现见 `go/courses.go` 的 `switchCourseOpt`、`go/course.go` 的 `crawlCourse`。
+按当前列表的序号选课。课程与教学班都匹配时复用快照，缺少快照或切换教学班时调用
+`go/scan_doc.go` 的 `refreshCourse` 同时更新结构与附件。准备好快照后写入 `state/course/target.json`。
 
 ### SelectCourseByURL(raw) -> CourseDetail
 
-从课程页链接选课：解析 URL 里的 `courseid` / `clazzid` / `cpi` / `enc`，写
-`state/course/target.json` 后立刻抓取课程结构。链接里没有 `courseid` 或 `clazzid`
+从课程页链接解析 `courseid` / `clazzid` / `cpi` / `enc`，刷新课程结构与附件后写入
+`state/course/target.json`。链接里没有 `courseid` 或 `clazzid`
 时 reject，提示从课程页地址栏复制完整链接。上游解析见 `go/init_cmd.go` 的 `targetFromURL`。
 
 ### RefreshCourse() -> CourseDetail
 
-对当前课程重新抓取章节、视频与作业，写 `state/course/course.json`。
+用上游 `hsc refresh` 的同一个入口抓取当前课程的章节、视频、文档和作业，
+同时更新 `state/course/course.json` 与 `state/course/scan.json`。
 没有课程配置或未登录时 reject。
 
 ### GetCourseDetail() -> CourseDetail
@@ -152,7 +152,7 @@
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | hasCourse | boolean | 是否已有课程结构缓存 |
-| stale | boolean | 缓存属于另一门课（需要重新抓取） |
+| stale | boolean | 缓存属于另一门课或教学班，任务列表为空，重新抓取后恢复 |
 | docScanned | boolean | 是否已有当前课程的 `state/course/scan.json`（文档任务扫描结果） |
 | target | Target | 课程参数：`name` `courseId` `clazzId` `cpi` `enc` |
 | summary | CourseSummary | `chapters` `videos` `videosPassed` `works` `docs` `docsPassed` `durationHours` `speedLimited` `fetchedAt` |
@@ -167,7 +167,7 @@
 
 ### ScanCourse() -> CourseDetail
 
-逐章扫描附件（对应上游 `hsc scan`），结果写入 `state/course/scan.json`，返回刷新后的课程详情。
+逐章扫描附件，复用与 `RefreshCourse` 相同的上游刷新入口，返回两份快照更新后的课程详情。
 扫描需要已登录并已配置课程，可能要十几秒；GUI 用 busy 状态提示。
 
 ### CompleteDocs() -> CompleteDocsResult
@@ -175,9 +175,8 @@
 完成未完成的文档任务（对应上游 `hsc doc`）：调用上游 `cmdDoc` 逐个完成，再重新扫描
 `scan.json` 刷新状态。未扫描时 reject，提示先点“扫描文档任务”。
 
-上游 `cmdDoc` 不返回数量，只把 `完成 X，跳过 Y，失败 Z` 写进 `state/gcli.log`；
-GUI 读本次新增日志来给结果，**不拿“完成前后未完成数量”当成功依据**——平台的卡片
-`isPassed` 有时不会马上回写，按数量会误报“没有文档完成”。
+GUI 从上游写入的 `state/logs/gcli.log` 和轮转文件中读取本次新增的完成、跳过和失败统计。
+列表以重新扫描取得的 `isPassed` 为准。平台卡片状态回写延迟时，提示稍后重新扫描。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -213,11 +212,12 @@ GUI 读本次新增日志来给结果，**不拿“完成前后未完成数量�
   不再提供开关）；后端保留 false = 强制 1 倍的语义给 CLI/测试。开始播放的 `starting`
   事件会说明有几个限速点
 - 每个任务点通过后会立刻把 `isPassed` 写回 `state/course/course.json`，CLI 读同一份缓存
+- 可重试的播放错误间隔 2 秒重试一次。转码中或尚未就绪的视频排到其余任务之后，按 60、120、240 秒重试
 - 同一时间只允许一个播放任务，重复调用 reject；未登录、未抓取课程结构时 reject
 
 ### CancelPlay() -> void
 
-停止正在进行的播放：当前这一次上报完成后结束，事件会再推一条 `cancelled`。
+停止正在进行的播放。等待重试时立即取消等待，正在上报时等本次请求返回，然后推送 `cancelled`。
 
 ### GetQuizOverview() -> QuizOverview
 
@@ -274,11 +274,12 @@ GUI 读本次新增日志来给结果，**不拿“完成前后未完成数量�
 | retries | number | 单题重试次数 |
 | message | string | 状态说明，可直接展示 |
 
-文件不存在时按上游默认值生成。上游实现见 `go/config_toml.go` 的 `loadConfig`。
+文件不存在时按上游默认值生成。未配置时设置页显示 DeepSeek 的 `/v1` 地址和 `deepseek-flash`。
+上游实现见 `go/config_toml.go` 的 `loadConfig`。
 
 ### SaveQuizSettings(settings) -> QuizSettings
 
-写回 `state/config.toml`。字段不合法时 reject，错误文本可直接展示（温度 0 到 2、
+原子写回 `state/config.toml`。字段不合法时 reject，错误文本可直接展示（温度 0 到 2、
 max_tokens 1 到 128000、超时 1 到 600 秒、间隔 0 到 60000 毫秒、重试 0 到 10、
 地址必须是 http(s)、题型必须在上面的白名单里）。`apiKey` 留空表示沿用原值。
 
@@ -302,6 +303,7 @@ max_tokens 1 到 128000、超时 1 到 600 秒、间隔 0 到 60000 毫秒、重
 
 - 配置了 `auto_submit=true` 且 `only<0` 时，作答完成后自动调用交卷（与上游一致）
 - 同步阻塞调用，一次只能跑一轮；未启用、没有 Key、没抓题时 reject
+- 已选课时核对题目缓存与当前课程及教学班，缓存过期时提示重新抓取题目
 
 ### SubmitQuizzes(only) -> QuizSubmitResult
 
@@ -318,7 +320,8 @@ max_tokens 1 到 128000、超时 1 到 600 秒、间隔 0 到 60000 毫秒、重
 | failed | number | 失败的份数 |
 | message | string | 结果说明，可直接展示 |
 
-交卷是状态变更操作，前端必须二次确认。协议与端点在上游 `go/quiz.go` 的 `cmdQuizSubmit`。
+交卷前核对题目缓存及前端的二次确认，调用上游 `go/quiz.go` 的 `cmdQuizSubmit` 时以实际提交模式执行。
+结果取自 `state/logs/gcli.log` 与轮转文件中本次新增的汇总。
 
 ### GetQuizBank() / ClearQuizBank() -> QuizBankInfo
 
@@ -378,8 +381,8 @@ max_tokens 1 到 128000、超时 1 到 600 秒、间隔 0 到 60000 毫秒、重
 | message | string | 日志内容 |
 
 内存里最多保留最近 300 条；debug 构建同时追加到
-`state/logs/gui-debug-YYYYMMDD.log`（一天一个文件，超过 2MB 轮转成 `.1.log`），
-release 构建不写任何日志文件。
+`state/logs/gui-debug-YYYYMMDD.log`（一天一个文件，超过 2MB 轮转成 `.1.log`）。
+文档和交卷沿用上游的 `gcli.log` 读取任务统计，两种构建均适用。
 
 ### ClearDebugLog() -> void
 
@@ -415,7 +418,7 @@ release 构建不写任何日志文件。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| state | string | `starting` `video` `progress` `passed` `skipped` `failed` `finished` `cancelled` |
+| state | string | `starting` `video` `progress` `waiting` `passed` `skipped` `failed` `finished` `cancelled` |
 | message | string | 给用户看的一句话 |
 | objectId | string | 当前视频的 objectId |
 | title | string | 当前视频标题 |
@@ -432,6 +435,7 @@ release 构建不写任何日志文件。
 - `starting`：开始播放，message 里是总任务点数和总时长
 - `video`：开始处理某个任务点
 - `progress`：一次上报后的进度
+- `waiting`：等待尚未就绪的视频重试，`message` 含等待秒数，播放仍可停止
 - `passed`：该任务点通过，已写回 `course/course.json`
 - `skipped`：服务端已标记通过，跳过
 - `failed`：该任务点失败，message 里是原因
@@ -469,7 +473,7 @@ release 构建不写任何日志文件。
 - 凭据加密格式：上游 `go/creds.go`
 - 状态路径映射：上游 `go/config.go` 的 `stateLayout`
 - 播放上报、限速与签名：上游 `go/video.go`；开播前刷新参数：`go/video_refresh.go`
-- 文档任务扫描与完成：上游 `go/scan_doc.go`
+- 课程与附件统一刷新、文档任务完成：上游 `go/scan_doc.go` 的 `refreshCourse` / `cmdDoc`
 - 作业/测验抓题与解析：上游 `go/quiz.go`（`cmdQuizDump` / `parseQuiz`）
 - 自动答题与 LLM 调用：上游 `go/quiz_solve.go` / `go/quiz_llm.go` / `go/quiz_bank.go`
 - 交卷：上游 `go/quiz.go` 的 `cmdQuizSubmit`；批阅状态：`go/quiz_peek.go`

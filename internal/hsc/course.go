@@ -1,12 +1,17 @@
 package hsc
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
-	"sync"
 )
+
+// errNoCards 表示页面里没有 mArg。
+// 章节的练习题 tab 常常不存在，服务端直接返回没有 mArg 的页面，
+// 这属于正常情况，调用方据此区分「tab 不存在」与「请求失败」。
+var errNoCards = errors.New("页面里没有 mArg")
 
 // Attachment 章节卡片里的一个任务点
 type Attachment struct {
@@ -121,19 +126,9 @@ func extractJSON(html, marker string) ([]byte, error) {
 var reToOld = regexp.MustCompile(`toOld\('(\d+)',\s*'(\d+)'`)
 var reChapterTitle = regexp.MustCompile(`title="([^"]{1,120})"`)
 
-// fetchChapters 从章节列表页解析章节
-func fetchChapters(c *Client, t Target) ([]Chapter, int, error) {
-	u := fmt.Sprintf("%s/mooc-smartcourse/mooc2-ans/mycourse/studentcourse?courseid=%s&clazzid=%s",
-		smartOrigin, t.CourseID, t.ClazzID)
-	_, finalURL, body, err := c.Follow(u, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	if strings.Contains(finalURL, "/logout") {
-		return nil, 0, fmt.Errorf("会话已失效，请重新登录")
-	}
-	html := string(body)
-	var out []Chapter
+// parseChapterIDs 按出现顺序解析章节 knowledgeid，并去重。
+func parseChapterIDs(html string) []string {
+	var out []string
 	seen := map[string]bool{}
 	for _, m := range reToOld.FindAllStringSubmatch(html, -1) {
 		kid := m[2]
@@ -141,12 +136,31 @@ func fetchChapters(c *Client, t Target) ([]Chapter, int, error) {
 			continue
 		}
 		seen[kid] = true
-		out = append(out, Chapter{KnowledgeID: kid})
+		out = append(out, kid)
 	}
-	return out, len(body), nil
+	return out
 }
 
-// fetchCards 拉某一章节某个 tab 页的 mArg
+// fetchChapters 从章节列表页解析章节，同时把页面原文返回给调用方判断空页面原因
+func fetchChapters(c *Client, t Target) ([]Chapter, string, error) {
+	u := fmt.Sprintf("%s/mooc-smartcourse/mooc2-ans/mycourse/studentcourse?courseid=%s&clazzid=%s",
+		smartOrigin, t.CourseID, t.ClazzID)
+	_, finalURL, body, err := c.Follow(u, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if sessionExpired(finalURL) {
+		return nil, "", fmt.Errorf("会话已失效，先执行 hsc login")
+	}
+	html := string(body)
+	var out []Chapter
+	for _, kid := range parseChapterIDs(html) {
+		out = append(out, Chapter{KnowledgeID: kid})
+	}
+	return out, html, nil
+}
+
+// fetchCards 获取某一章节某个 tab 页的 mArg
 func fetchCards(c *Client, t Target, knowledgeID string, num int) (*mArg, error) {
 	u := fmt.Sprintf("%s/mooc-ans/knowledge/cards?clazzid=%s&courseid=%s&knowledgeid=%s&num=%d&ut=s&cpi=%s&v=2025-0424-1038-4&mooc2=1&isMicroCourse=false&editorPreview=0&crossId=",
 		smartOrigin, t.ClazzID, t.CourseID, knowledgeID, num, t.CPI)
@@ -156,7 +170,7 @@ func fetchCards(c *Client, t Target, knowledgeID string, num int) (*mArg, error)
 	}
 	raw, err := extractJSON(string(body), "mArg")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w：%v", errNoCards, err)
 	}
 	var m mArg
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -165,132 +179,17 @@ func fetchCards(c *Client, t Target, knowledgeID string, num int) (*mArg, error)
 	return &m, nil
 }
 
-// cmdCourse 抓课程结构
-func cmdCourse() error {
-	t, err := loadTarget()
-	if err != nil {
-		return err
+// errNoChapters 课程没有解析到任何章节。平台对没有线上内容的课程会返回
+// 一个只有表头与「暂无章节内容」占位的页面，这种情况与页面结构异常要分开说。
+func errNoChapters(t Target, html string) error {
+	name := t.Name
+	if name == "" {
+		name = t.CourseID
 	}
-	c := newClient(NewJar())
-	if err := loadSession(c); err != nil {
-		return err
+	if strings.Contains(html, "暂无章节内容") {
+		return fmt.Errorf("课程「%s」暂无章节内容，平台上暂无线上任务点；可执行 hsc init 选择其他课程", truncate(name, 24))
 	}
-	_, err = crawlCourse(c, t)
-	return err
-}
-
-// crawlCourse 抓课程结构并写入 state/course.json
-func crawlCourse(c *Client, t Target) (*CourseSnapshot, error) {
-	chapters, size, err := fetchChapters(c, t)
-	if err != nil {
-		return nil, err
-	}
-	logf("章节列表页 %d 字节，解析出 %d 个章节", size, len(chapters))
-
-	snap := CourseSnapshot{Target: t, Chapters: chapters}
-
-	// 并发抓每章卡片（原来串行，154 章要 3.6 秒）
-	type chapterResult struct {
-		reportURL string
-		videos    []VideoPoint
-		works     []WorkPoint
-	}
-	results := make([]chapterResult, len(chapters))
-	var failMu sync.Mutex
-	failCount := 0
-	const workers = 8
-	parallelEach(len(chapters), workers, func(i int) {
-		ch := chapters[i]
-		// 服务端偶发返回没有 mArg 的页面，重试几次；一次失败就放弃会丢掉整章任务点
-		var m *mArg
-		var err error
-		for attempt := 0; attempt < 3; attempt++ {
-			if m, err = fetchCards(c, t, ch.KnowledgeID, 0); err == nil {
-				break
-			}
-			sleepSec(0.3 * float64(attempt+1))
-		}
-		if err != nil {
-			failMu.Lock()
-			failCount++
-			failMu.Unlock()
-			if i < 3 {
-				logf("  章节 %s 抓取失败: %v", ch.KnowledgeID, err)
-			}
-			return
-		}
-		r := chapterResult{}
-		if v, ok := m.Defaults["reportUrl"].(string); ok && v != "" {
-			r.reportURL = v
-		}
-		for _, a := range m.Attachments {
-			mod := a.Property.Module
-			switch {
-			case a.Type == "video" || mod == "insertvideo":
-				oid := firstNonEmpty(a.ObjectID, a.ObjectIDCamel, a.Property.ObjectID)
-				if oid == "" {
-					continue
-				}
-				r.videos = append(r.videos, VideoPoint{
-					ChapterID: ch.KnowledgeID, Title: firstNonEmpty(a.Property.Name, a.Property.Title),
-					ObjectID: oid, JobID: a.JobID, OtherInfo: a.OtherInfo,
-					AttDuration: a.AttDuration, AttDurationEnc: a.AttDurationEnc,
-					VideoFaceCaptureEnc: a.VideoFaceCaptureEnc,
-					IsPassed:            a.IsPassed, PlayTime: a.PlayTime,
-				})
-			case a.Type == "workid" || a.Type == "work" || mod == "work":
-				r.works = append(r.works, WorkPoint{
-					ChapterID: ch.KnowledgeID, Page: 0, Title: a.Property.Title,
-					WorkID: firstNonEmpty(a.Property.WorkID, a.Property.WorkIDAlt),
-					JobID:  a.JobID, Enc: a.Enc, WorkType: a.Property.WorkType,
-				})
-			}
-		}
-		results[i] = r
-	})
-
-	// 按章节顺序汇总，保证输出稳定
-	for _, r := range results {
-		if snap.ReportURL == "" && r.reportURL != "" {
-			snap.ReportURL = r.reportURL
-		}
-		snap.Videos = append(snap.Videos, r.videos...)
-		snap.Works = append(snap.Works, r.works...)
-	}
-
-	if failCount > 0 {
-		ratio := float64(failCount) / float64(len(chapters))
-		logf("有 %d/%d 个章节抓取失败", failCount, len(chapters))
-		if ratio >= 0.3 {
-			return nil, fmt.Errorf("%.0f%% 的章节抓取失败，稍后重试（服务器可能临时限流）", ratio*100)
-		}
-	}
-
-	passed := 0
-	total := 0
-	for _, v := range snap.Videos {
-		total += v.AttDuration
-		if v.IsPassed {
-			passed += v.AttDuration
-		}
-	}
-	// 抓空了就别覆盖已有快照，否则下一次 play 会以为这门课没任务点
-	if len(snap.Videos) == 0 && len(snap.Works) == 0 {
-		return nil, fmt.Errorf("没抓到任何任务点，保留原有 state/course.json 不动")
-	}
-	if err := writeJSON(statePath("course.json"), snap); err != nil {
-		return nil, err
-	}
-	limited := 0
-	for _, v := range snap.Videos {
-		if speedLimited(v.OtherInfo) {
-			limited++
-		}
-	}
-	speedTag := speedSummary(limited, len(snap.Videos))
-	logf("视频 %d 个（已通过 %d 个，总时长 %.2f 小时）| 作业 %d 个 | %s",
-		len(snap.Videos), countPassed(snap.Videos), float64(total)/3600, len(snap.Works), speedTag)
-	return &snap, nil
+	return fmt.Errorf("课程「%s」没有解析到章节，可能是线下课或尚未开始的课程；请重新执行 hsc init 选择其他课程", truncate(name, 24))
 }
 
 func firstNonEmpty(vals ...string) string {

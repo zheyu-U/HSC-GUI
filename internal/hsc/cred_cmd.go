@@ -17,7 +17,7 @@ func cmdCred(args []string) error {
 			if err := saveCreds(u, p); err != nil {
 				return err
 			}
-			fmt.Printf("已保存 state/%s (账号 %s)\n", encCredFile, maskUser(u))
+			outf("已保存 state/auth/%s（账号 %s）", encCredFile, maskUser(u))
 			return nil
 		}
 		ok, err := migratePlainCreds()
@@ -25,10 +25,10 @@ func cmdCred(args []string) error {
 			return err
 		}
 		if ok {
-			fmt.Println("已迁移 cred.txt 为加密文件，明文已删除")
+			outln("已迁移 cred.txt 为加密文件，明文已删除")
 			return credStatus()
 		}
-		return fmt.Errorf("没有可迁移的明文；用法: hsc cred save <学号> <密码>")
+		return fmt.Errorf("无可迁移的明文凭据，用法：hsc cred save <学号> <密码>")
 	case "show":
 		c, err := loadCreds()
 		if err != nil {
@@ -38,20 +38,28 @@ func cmdCred(args []string) error {
 		if c.Source == "enc" {
 			src = "加密文件"
 		}
-		fmt.Printf("来源: %s\n账号: %s\n密码: %s\n", src, c.Username, c.Password)
+		outf("来源：%s", src)
+		// 凭据文件本身是加密的，但终端输出会进历史、录屏与滚动缓冲，
+		// 这里一律打码，只保留账号前四位用于确认存的是哪个号
+		fmt.Println("账号: " + maskUser(c.Username))
+		if c.Password == "" {
+			fmt.Println("密码: （空）")
+		} else {
+			fmt.Println("密码: ****")
+		}
 		return nil
 	case "", "status":
 		return credStatus()
 	case "forget":
 		removed := forgetCreds()
 		if len(removed) == 0 {
-			fmt.Println("— 本来就没有凭据文件")
+			outln("当前没有凭据文件")
 			return nil
 		}
-		fmt.Println("已删除: " + joinStrings(removed, ", "))
+		outln("已删除: " + joinStrings(removed, ", "))
 		return nil
 	default:
-		return fmt.Errorf("未知子命令: %s（可用 save/show/status/forget）", sub)
+		return fmt.Errorf("未知子命令 %s，可用 save / show / status / forget", sub)
 	}
 }
 
@@ -64,10 +72,10 @@ func credStatus() error {
 		if _, err := loadEncryptedCreds(); err == nil {
 			var cf credFile
 			_ = readJSON(statePath(encCredFile), &cf)
-			fmt.Printf("  保存于 %s  账号 %s\n", cf.SavedAt, cf.User)
-			fmt.Println("  可解密 : 是")
+			fmt.Printf("保存于 %s  账号 %s\n", cf.SavedAt, cf.User)
+			fmt.Println("可解密 : 是")
 		} else {
-			fmt.Println("  可解密 : 否（换机器/换用户/被改过）")
+			fmt.Println("可解密 : 否（更换机器或用户后无法解密）")
 		}
 	}
 	return nil

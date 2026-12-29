@@ -102,8 +102,8 @@ func parseQuiz(html string) []Question {
 		titleHTML := ""
 		if m := reTitle.FindStringSubmatch(h); m != nil {
 			titleHTML = m[1]
-		} else if len(h) > 800 {
-			titleHTML = h[:800]
+		} else if rs := []rune(h); len(rs) > 800 {
+			titleHTML = string(rs[:800])
 		} else {
 			titleHTML = h
 		}
@@ -218,7 +218,7 @@ var browserHeaders = map[string]string{
 	"Referer":                   smartOrigin + "/ananas/modules/work/index.html?v=1",
 }
 
-// cmdQuizDump 抓题
+// cmdQuizDump 抓取题目
 func cmdQuizDump() error {
 	t, err := loadTarget()
 	if err != nil {
@@ -228,8 +228,8 @@ func cmdQuizDump() error {
 	if err != nil {
 		return err
 	}
-	c := newClient(NewJar())
-	if err := loadSession(c); err != nil {
+	c, err := sessionClient()
+	if err != nil {
 		return err
 	}
 
@@ -250,7 +250,7 @@ func cmdQuizDump() error {
 		_ = pageURL
 		_, _, body, err := c.Follow(pageURL, browserHeaders)
 		if err != nil {
-			logf("抓取失败 %s: %v", truncate(r.Title, 20), err)
+			logf("抓取失败 %s：%v", truncate(r.Title, 20), err)
 			continue
 		}
 		html := string(body)
@@ -260,15 +260,15 @@ func cmdQuizDump() error {
 		}
 		// 平台对不同状态返回不同标题：查看作业=已提交，500=服务端异常
 		if strings.Contains(title, "已批阅") || strings.Contains(title, "查看作业") {
-			logf("  跳过（已提交） %s", truncate(r.Title, 24))
+			logDim("跳过（已提交） %s", truncate(r.Title, 24))
 			continue
 		}
 		if strings.TrimSpace(title) == "500" || len(html) < 3000 {
-			logf("  跳过（平台返回错误页，标题 %s，%d 字节） %s", firstNonEmpty(title, "空"), len(html), truncate(r.Title, 20))
+			logf("跳过（平台返回错误页，标题 %s，%d 字节） %s", firstNonEmpty(title, "空"), len(html), truncate(r.Title, 20))
 			continue
 		}
 		if os.Getenv("HSC_DUMP_QUIZ_HTML") != "" {
-			_ = os.WriteFile(statePath("quiz-raw-"+fmt.Sprint(len(quizzes))+".html"), []byte(html), 0o644)
+			_ = os.WriteFile(statePath("quiz-raw-"+fmt.Sprint(len(quizzes))+".html"), []byte(html), 0o600)
 		}
 		qs := parseQuiz(html)
 		action := ""
@@ -301,7 +301,7 @@ func cmdQuizDump() error {
 			}
 		}
 	}
-	_ = os.WriteFile(statePath("quiz-readable.txt"), []byte(sb.String()), 0o644)
+	_ = os.WriteFile(statePath("quiz-readable.txt"), []byte(sb.String()), 0o600)
 	sort.Slice(quizzes, func(i, j int) bool { return quizzes[i].Index < quizzes[j].Index })
 	logf("共 %d 份未完成测验，题目总数 %d", len(quizzes), total)
 	return nil
@@ -335,6 +335,108 @@ func answerAsString(a Answer) (string, []string) {
 	return "", nil
 }
 
+// isLoginPageText 判断交卷返回的 HTML 是不是登录页。
+// 会话中途失效时平台不报错，而是把登录页当结果返回，只能依据标题识别。
+func isLoginPageText(html string) bool {
+	title := html
+	if m := reTitlePage.FindStringSubmatch(html); m != nil {
+		title = strings.TrimSpace(m[1])
+	}
+	if rs := []rune(title); len(rs) > 200 {
+		title = string(rs[:200])
+	}
+	for _, kw := range []string{"登录", "登陆", "统一身份认证", "认证"} {
+		if strings.Contains(title, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildAnswerForm 把一份测验的答案填进表单，返回表单与已填题数。
+// 隐藏域、answerwqbid 与每题答案都在这里处理；enc 由调用方在 validate 之后补上。
+func buildAnswerForm(q Quiz, ans map[string]Answer) (url.Values, int) {
+	form := url.Values{}
+	for k, v := range q.Hidden {
+		form.Set(k, v)
+	}
+	form.Set("pyFlag", "")
+
+	var qids []string
+	for _, qq := range q.Questions {
+		if qq.QID != "" {
+			qids = append(qids, qq.QID)
+		}
+	}
+	form.Set("answerwqbid", strings.Join(qids, ",")+",")
+
+	filled := 0
+	for _, qq := range q.Questions {
+		raw, ok := ans[qq.QID]
+		if !ok {
+			continue
+		}
+		str, arr := answerAsString(raw)
+		if str == "" && len(arr) == 0 {
+			continue
+		}
+		if qq.QType == 2 || strings.Contains(qq.TypeLabel, "填空") {
+			parts := arr
+			if len(parts) == 0 {
+				parts = strings.Split(str, "||")
+			}
+			type item struct {
+				Content string `json:"content"`
+				Name    string `json:"name"`
+			}
+			var items []item
+			for i, p := range parts {
+				items = append(items, item{Content: p, Name: fmt.Sprint(i + 1)})
+				form.Set(fmt.Sprintf("answerEditor%s%d", qq.QID, i+1), p)
+			}
+			b, _ := json.Marshal(items)
+			form.Set("answer"+qq.QID, string(b))
+		} else if len(arr) > 0 {
+			form.Set("answer"+qq.QID, strings.Join(arr, ""))
+		} else {
+			form.Set("answer"+qq.QID, str)
+		}
+		// answertype 必须沿用页面隐藏域，不要用推断的题型覆盖
+		if form.Get("answertype"+qq.QID) == "" {
+			form.Set("answertype"+qq.QID, fmt.Sprint(qq.QType))
+		}
+		filled++
+	}
+	return form, filled
+}
+
+// resolveSubmitAction 把页面给的 form action 归一成 /mooc-ans/work/ 下的端点。
+// 页面会给出三种形态，按页面路径直接 resolve 相对地址会拼成 404 的 /api/ 路径。
+func resolveSubmitAction(q Quiz) string {
+	action := q.Action
+	switch {
+	case action == "":
+		return smartOrigin + "/mooc-ans/work/addStudentWorkNewWeb"
+	case strings.HasPrefix(action, "addStudentWorkNewWeb"):
+		return smartOrigin + "/mooc-ans/work/" + action
+	case strings.Contains(action, "/mooc-ans/api/addStudentWorkNewWeb"):
+		action = strings.Replace(action, "/mooc-ans/api/addStudentWorkNewWeb",
+			"/mooc-ans/work/addStudentWorkNewWeb", 1)
+		return resolveURL(q.PageURL, action)
+	default:
+		return resolveURL(q.PageURL, action)
+	}
+}
+
+// submitEndpoint 在端点后追加交卷的固定参数
+func submitEndpoint(action string) string {
+	sep := "?"
+	if strings.Contains(action, "?") {
+		sep = "&"
+	}
+	return action + sep + "ua=pc&formType=post&saveStatus=1&pos=&version=1"
+}
+
 // submitReason 从平台返回里取出可读原因，不打整坨 JSON
 func submitReason(msg string) string {
 	var out struct {
@@ -350,11 +452,11 @@ func submitReason(msg string) string {
 			return "服务端返回 status=false"
 		}
 	}
-	return truncate(strings.TrimSpace(msg), 60)
+	return "平台返回无法解析的内容"
 }
 
-// cmdQuizSubmit 交卷
-func cmdQuizSubmit(only int) error {
+// cmdQuizSubmit 交卷；dry 为 true 时只列答案，不提交
+func cmdQuizSubmit(only int, dry bool) error {
 	t, err := loadTarget()
 	if err != nil {
 		return err
@@ -365,19 +467,74 @@ func cmdQuizSubmit(only int) error {
 	}
 	answers := map[string]map[string]Answer{}
 	if err := readJSON(statePath("answers.json"), &answers); err != nil {
-		return fmt.Errorf("没有 state/answers.json，先执行 hsc quiz solve 或手动写一份")
+		return fmt.Errorf("缺少 state/quiz/answers.json，请执行 hsc quiz solve 或手动填写")
 	}
 
 	okCount, skipCount, failCount := 0, 0, 0
+	dryCount, dryQ, dryBlank := 0, 0, 0
+	relogins := 0
+	reloginFailed := false
+	needRelogin := false
 	for _, q := range quizzes {
 		if only >= 0 && q.Index != only {
 			continue
 		}
 		ans, has := answers[fmt.Sprint(q.Index)]
 		if !has || len(ans) == 0 {
-			logf("[%d] 没有答案，跳过 %s", q.Index, truncate(q.Title, 20))
+			// dry 是给用户看的预览，整段走 stdout，避免与 stderr 交错后顺序错乱
+			if dry {
+				outf("[%d] 没有答案，跳过 %s", q.Index, truncate(q.Title, 20))
+			} else {
+				logf("[%d] 没有答案，跳过 %s", q.Index, truncate(q.Title, 20))
+			}
 			skipCount++
 			continue
+		}
+		if dry {
+			filled, missing, shown := 0, 0, 0
+			outf("[%d] %s  题目 %d", q.Index, truncate(q.Title, 24), len(q.Questions))
+			for _, qq := range q.Questions {
+				raw, ok := ans[qq.QID]
+				text := ""
+				if ok {
+					str, arr := answerAsString(raw)
+					text = str
+					if len(arr) > 0 {
+						text = strings.Join(arr, " | ")
+					}
+				}
+				if text == "" {
+					missing++
+					continue
+				}
+				filled++
+				if shown < 20 {
+					outln(fmt.Sprintf("    %s  %-6s %s", qq.QID, truncate(qq.TypeLabel, 6), truncate(text, 60)))
+					shown++
+				}
+			}
+			if filled > shown {
+				outln(fmt.Sprintf("    其余 %d 题略", filled-shown))
+			}
+			outln(fmt.Sprintf("    已答 %d，未答 %d", filled, missing))
+			dryCount++
+			dryQ += filled
+			dryBlank += missing
+			continue
+		}
+		// 上一份因登录态失效而失败时，先续一次登录再提交这一份
+		if needRelogin && relogins < maxRelogins {
+			needRelogin = false
+			logWarn("上一份提交失败疑似登录态失效，尝试自动重新登录")
+			if rerr := autoRelogin(c0Client()); rerr != nil {
+				logErr("自动重新登录未成功：%v", rerr)
+				logDim("本次运行不再尝试自动登录，请手动执行 hsc login 后重新运行")
+				relogins = maxRelogins
+				reloginFailed = true
+			} else {
+				relogins++
+				logOK("已重新登录，继续提交")
+			}
 		}
 		// 交卷前先 /work/validate
 		validateU := fmt.Sprintf("%s/mooc-ans/work/validate?classId=%s&courseId=%s&knowledgeId=%s&cpi=%s",
@@ -390,79 +547,11 @@ func cmdQuizSubmit(only int) error {
 			}
 		}
 
-		form := url.Values{}
-		for k, v := range q.Hidden {
-			form.Set(k, v)
-		}
-		form.Set("enc", vEnc)
-		form.Set("pyFlag", "")
-		var qids []string
-		for _, qq := range q.Questions {
-			if qq.QID != "" {
-				qids = append(qids, qq.QID)
-			}
-		}
-		form.Set("answerwqbid", strings.Join(qids, ",")+",")
+		vEncSet := vEnc
+		form, filled := buildAnswerForm(q, ans)
+		form.Set("enc", vEncSet)
 
-		filled := 0
-		for _, qq := range q.Questions {
-			raw, ok := ans[qq.QID]
-			if !ok {
-				continue
-			}
-			str, arr := answerAsString(raw)
-			if str == "" && len(arr) == 0 {
-				continue
-			}
-			isBlank := qq.QType == 2 || strings.Contains(qq.TypeLabel, "填空")
-			if isBlank {
-				parts := arr
-				if len(parts) == 0 {
-					parts = strings.Split(str, "||")
-				}
-				type item struct {
-					Content string `json:"content"`
-					Name    string `json:"name"`
-				}
-				var items []item
-				for i, p := range parts {
-					items = append(items, item{Content: p, Name: fmt.Sprint(i + 1)})
-					form.Set(fmt.Sprintf("answerEditor%s%d", qq.QID, i+1), p)
-				}
-				b, _ := json.Marshal(items)
-				form.Set("answer"+qq.QID, string(b))
-			} else {
-				if len(arr) > 0 {
-					form.Set("answer"+qq.QID, strings.Join(arr, ""))
-				} else {
-					form.Set("answer"+qq.QID, str)
-				}
-			}
-			if form.Get("answertype"+qq.QID) == "" {
-				form.Set("answertype"+qq.QID, fmt.Sprint(qq.QType))
-			}
-			filled++
-		}
-
-		// 页面的 form action 有三种形态，必须落到 /mooc-ans/work/ 而不是 /mooc-ans/api/
-		// （后者是 404，练习题页面给的就是相对地址，按页面路径解析会拼错）
-		action := q.Action
-		switch {
-		case action == "":
-			action = smartOrigin + "/mooc-ans/work/addStudentWorkNewWeb"
-		case strings.HasPrefix(action, "addStudentWorkNewWeb"):
-			action = smartOrigin + "/mooc-ans/work/" + action
-		case strings.Contains(action, "/mooc-ans/api/addStudentWorkNewWeb"):
-			action = strings.Replace(action, "/mooc-ans/api/addStudentWorkNewWeb", "/mooc-ans/work/addStudentWorkNewWeb", 1)
-			action = resolveURL(q.PageURL, action)
-		default:
-			action = resolveURL(q.PageURL, action)
-		}
-		sep := "?"
-		if strings.Contains(action, "?") {
-			sep = "&"
-		}
-		action += sep + "ua=pc&formType=post&saveStatus=1&pos=&version=1"
+		action := submitEndpoint(resolveSubmitAction(q))
 
 		c := c0Client()
 		_, body, err := c.Do("POST", action, form, map[string]string{
@@ -473,37 +562,58 @@ func cmdQuizSubmit(only int) error {
 		})
 		msg := strings.TrimSpace(string(body))
 		if err != nil {
-			logf("[%d] 提交失败: %v", q.Index, err)
+			logErr("[%d] 提交失败：%v", q.Index, err)
+			if shouldRelogin(err) {
+				needRelogin = true
+			}
 			failCount++
 			continue
 		}
 		if strings.HasPrefix(strings.TrimSpace(msg), "<") {
 			failCount++
 			reason := "平台返回 HTML 错误页"
-			if m := regexp.MustCompile(`<title>([^<]*)</title>`).FindStringSubmatch(msg); m != nil {
+			if m := reTitlePage.FindStringSubmatch(msg); m != nil {
 				reason += "（标题 " + strings.TrimSpace(m[1]) + "）"
 			}
 			if regexp.MustCompile(`查看作业|已提交|已批阅`).MatchString(msg) {
 				reason = "作业已提交过，不能重复提交"
+			} else if isLoginPageText(msg) {
+				// 会话在交卷途中失效，平台会返回登录页
+				needRelogin = true
 			}
-			logf("[%d] 提交失败: %s", q.Index, reason)
+			logErr("[%d] 提交失败：%s", q.Index, reason)
 			continue
 		}
 		ok := strings.Contains(msg, `"status":true`) || strings.Contains(msg, "success")
 		if ok {
 			okCount++
-			logf("[%d] %d/%d 题  已提交", q.Index, filled, len(q.Questions))
+			logOK("[%d] %d/%d 题  已提交", q.Index, filled, len(q.Questions))
 		} else {
 			failCount++
-			logf("[%d] 提交失败: %s", q.Index, submitReason(msg))
+			logErr("[%d] 提交失败：%s", q.Index, submitReason(msg))
 		}
 		sleepSec(0.3)
 	}
-	if okCount+skipCount+failCount == 0 {
-		logf("没有可提交的测验（state/quizzes.json 里没有未完成的）")
+	if dry {
+		if dryCount == 0 {
+			outln("没有可提交的测验，quizzes.json 中无未完成项")
+			return nil
+		}
+		outf("预演完成：%d 份测验，已答 %d 题，未答 %d 题；去掉 --dry 后即可提交", dryCount, dryQ, dryBlank)
 		return nil
 	}
-	logf("提交完成：成功 %d，跳过 %d，失败 %d", okCount, skipCount, failCount)
+	if okCount+skipCount+failCount == 0 {
+		logf("没有可提交的测验，quizzes.json 中无未完成项")
+		return nil
+	}
+	switch {
+	case reloginFailed:
+		logf("提交完成：成功 %d，跳过 %d，失败 %d（自动登录失败，请手动执行 hsc login 后重新运行）", okCount, skipCount, failCount)
+	case relogins > 0:
+		logf("提交完成：成功 %d，跳过 %d，失败 %d（中途重新登录 %d 次）", okCount, skipCount, failCount, relogins)
+	default:
+		logf("提交完成：成功 %d，跳过 %d，失败 %d", okCount, skipCount, failCount)
+	}
 	return nil
 }
 

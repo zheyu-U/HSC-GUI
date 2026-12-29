@@ -8,7 +8,6 @@ package hsc
 import (
 	"fmt"
 	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -42,9 +41,7 @@ var quizAllowedTypes = []string{"choice", "multi", "judge", "fill", "essay"}
 // quizDefaultTypes 与上游 config_toml.go 的默认 types 一致。
 var quizDefaultTypes = []string{"choice", "multi", "judge", "fill"}
 
-// GUI 默认接 DeepSeek。上游 config_toml.go 的默认值仍是 OpenAI；这里只在
-// “还没配过”（未启用、没填 Key、还是 OpenAI 默认地址和模型）时替换设置页显示值，
-// 不改上游文件，也不覆盖用户已经填过的地址/模型。
+// GUI 显示带 /v1 的 DeepSeek 地址。未配置时兼容上游 1.6.0 的默认值和旧版默认值。
 const (
 	guiDefaultLLMBaseURL = "https://api.deepseek.com/v1"
 	// DeepSeek 2026-07 起把 deepseek-chat 换成了 V4 系列名字：通用用 deepseek-flash，
@@ -59,7 +56,8 @@ func guiLLMDefaults(cfg *Config) (string, string) {
 	if cfg.LLM.Enabled || strings.TrimSpace(cfg.LLM.APIKey) != "" {
 		return base, model
 	}
-	if base == "" || base == "https://api.openai.com/v1" {
+	if base == "" || base == "https://api.openai.com/v1" ||
+		(base == "https://api.deepseek.com" && model == guiDefaultLLMModel) {
 		base = guiDefaultLLMBaseURL
 	}
 	if model == "" || model == "gpt-4o-mini" || model == "deepseek-chat" {
@@ -161,7 +159,7 @@ func saveQuizSettings(in QuizSettings) (QuizSettings, error) {
 	}
 	content := "# hsc 配置（GUI 保存，CLI 读同一份）\n" +
 		"# 自动答题（hsc quiz solve）使用 [llm] 里的接口，格式兼容 OpenAI\n\n" + string(data)
-	if err := os.WriteFile(configPath(), []byte(content), 0o600); err != nil {
+	if err := writeFileAtomic(configPath(), []byte(content), 0o600); err != nil {
 		return QuizSettings{}, fmt.Errorf("保存 state/config.toml 失败: %w", err)
 	}
 
@@ -315,6 +313,11 @@ func solveQuizzes(only int, onEvent func(QuizEvent)) (QuizSolveResult, error) {
 	if err := readJSON(statePath("quizzes.json"), &quizzes); err != nil {
 		return fail("还没有抓取题目：先在作业与测验页点“抓取题目”")
 	}
+	if t, ok := loadTargetIfExists(); ok {
+		if err := validateQuizCourse(t, quizzes, only); err != nil {
+			return fail("%s", err)
+		}
+	}
 
 	// 已有答案先读出来合并，不覆盖之前答过的题（与上游一致）。
 	answers := map[string]map[string]Answer{}
@@ -444,12 +447,23 @@ func SubmitQuizzes(only int) (QuizSubmitResult, error) {
 
 // submitQuizzes 是 SubmitQuizzes 的本地部分，单独拆出来方便测试。
 func submitQuizzes(only int) (QuizSubmitResult, error) {
-	mark := markQuizLog()
-	if err := cmdQuizSubmit(only); err != nil {
+	t, err := loadTarget()
+	if err != nil {
+		return QuizSubmitResult{}, fmt.Errorf("请先选择需要交卷的课程")
+	}
+	var quizzes []Quiz
+	if err := readJSON(statePath("quizzes.json"), &quizzes); err != nil {
+		return QuizSubmitResult{}, fmt.Errorf("请先在作业与测验页抓取题目")
+	}
+	if err := validateQuizCourse(t, quizzes, only); err != nil {
+		return QuizSubmitResult{}, err
+	}
+	mark := markTaskLog()
+	if err := cmdQuizSubmit(only, false); err != nil {
 		msg := "交卷失败：" + err.Error()
 		return QuizSubmitResult{Message: msg}, fmt.Errorf("%s", msg)
 	}
-	if ok, skipped, failed, found := readQuizSubmitCounts(mark); found {
+	if ok, skipped, failed, found := parseQuizSubmitCounts(mark.appended()); found {
 		return QuizSubmitResult{
 			OK:      ok,
 			Skipped: skipped,
@@ -462,55 +476,41 @@ func submitQuizzes(only int) (QuizSubmitResult, error) {
 	}, nil
 }
 
-// 上游 logf 把运行日志追加到 state/gcli.log（见 internal/hsc/util.go），
-// 这里同时兼容 state/logs/gcli.log，只解析本次调用期间新增的部分。
+func validateQuizCourse(t Target, quizzes []Quiz, only int) error {
+	scan, err := loadCourseScan(t)
+	if err != nil {
+		return fmt.Errorf("请先扫描当前课程的作业与测验附件")
+	}
+	workIDs := make(map[string]bool)
+	for _, row := range scan.Rows {
+		if row.WorkID != "" {
+			workIDs[row.WorkID] = true
+		}
+	}
+	for _, q := range quizzes {
+		if only >= 0 && q.Index != only {
+			continue
+		}
+		if !workIDs[q.Work.WorkID] || !quizMatchesCourse(q, t) {
+			return fmt.Errorf("题目缓存与当前课程或教学班不符，请重新抓取题目")
+		}
+	}
+	return nil
+}
+
+// 上游把交卷结果写入 gcli.log，仅解析本次任务新增的最后一条汇总。
 var reQuizSubmitDone = regexp.MustCompile(`提交完成：成功\s*(\d+)，跳过\s*(\d+)，失败\s*(\d+)`)
 
-// quizLogMark 记录调用前的日志长度，避免读到上一次的"提交完成"。
-type quizLogMark map[string]int64
-
-func quizLogPaths() []string {
-	return []string{statePath("gcli.log"), statePath("logs", "gcli.log")}
-}
-
-func markQuizLog() quizLogMark {
-	mark := quizLogMark{}
-	for _, p := range quizLogPaths() {
-		if fi, err := os.Stat(p); err == nil {
-			mark[p] = fi.Size()
-		} else {
-			mark[p] = -1
-		}
+func parseQuizSubmitCounts(text string) (ok, skipped, failed int, found bool) {
+	matches := reQuizSubmitDone.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return 0, 0, 0, false
 	}
-	return mark
-}
-
-// readQuizSubmitCounts 从本次调用新增的日志里找最后一条提交统计。
-func readQuizSubmitCounts(mark quizLogMark) (ok, skipped, failed int, found bool) {
-	for _, p := range quizLogPaths() {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		switch prev := mark[p]; {
-		case prev < 0:
-			// 调用前没有这个文件，整个文件都是本次写的。
-		case int64(len(b)) > prev:
-			b = b[prev:]
-		default:
-			continue
-		}
-		matches := reQuizSubmitDone.FindAllStringSubmatch(string(b), -1)
-		if len(matches) == 0 {
-			continue
-		}
-		last := matches[len(matches)-1]
-		ok, _ = strconv.Atoi(last[1])
-		skipped, _ = strconv.Atoi(last[2])
-		failed, _ = strconv.Atoi(last[3])
-		return ok, skipped, failed, true
-	}
-	return 0, 0, 0, false
+	last := matches[len(matches)-1]
+	ok, _ = strconv.Atoi(last[1])
+	skipped, _ = strconv.Atoi(last[2])
+	failed, _ = strconv.Atoi(last[3])
+	return ok, skipped, failed, true
 }
 
 // QuizBankInfo 题库题量。
@@ -576,6 +576,11 @@ func peekQuizzes(only int) ([]QuizPeekItem, error) {
 	var quizzes []Quiz
 	if err := readJSON(statePath("quizzes.json"), &quizzes); err != nil {
 		return nil, fmt.Errorf("还没有抓取题目：先在作业与测验页点“抓取题目”，再查看批阅结果")
+	}
+	if t, ok := loadTargetIfExists(); ok {
+		if err := validateQuizCourse(t, quizzes, only); err != nil {
+			return nil, err
+		}
 	}
 	items := []QuizPeekItem{}
 	for _, q := range quizzes {

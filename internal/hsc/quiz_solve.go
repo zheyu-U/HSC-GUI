@@ -20,29 +20,25 @@ func cmdQuizSolve(args []string) error {
 		return err
 	}
 	if created {
-		fmt.Printf("已生成默认配置 %s\n", configPath())
+		outf("已生成默认配置 %s", configPath())
 	}
 
-	for _, a := range args {
-		switch {
-		case a == "--no-cache":
-			noCache = true
-		case strings.HasPrefix(a, "--only="):
-			only = atoiOr(strings.TrimPrefix(a, "--only="), -1)
-		case strings.HasPrefix(a, "--types="):
-			for _, t := range strings.Split(strings.TrimPrefix(a, "--types="), ",") {
-				if t = strings.TrimSpace(t); t != "" {
-					typeFilter[t] = true
-				}
+	noCache = hasFlag(args, "--no-cache")
+	only = intFlag(args, "--only", -1)
+	if types := strFlag(args, "--types", ""); types != "" {
+		for _, t := range strings.Split(types, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				typeFilter[t] = true
 			}
 		}
 	}
 
-	if !cfg.LLM.Enabled {
-		return fmt.Errorf("[llm] enabled = false，改 %s 后重试", configPath())
-	}
-	if cfg.LLM.APIKey == "" {
-		return fmt.Errorf("[llm] api_key 为空，填在 %s 里", configPath())
+	if !cfg.LLM.Enabled || cfg.LLM.APIKey == "" {
+		reason := "[llm] 段未启用"
+		if cfg.LLM.Enabled {
+			reason = "[llm] 段的 api_key 为空"
+		}
+		return fmt.Errorf("%s。%s", reason, llmConfigHint())
 	}
 
 	var quizzes []Quiz
@@ -92,7 +88,7 @@ func cmdQuizSolve(args []string) error {
 					raw, _ := jsonMarshal(cached)
 					answers[key][qq.QID] = Answer(raw)
 					ok++
-					logf("  %s %s -> %s（题库）", qq.QID, kind, fmtAns(cached))
+					logf("%s %s -> %s（题库）", dim(qq.QID), kindColor(kind), bold(fmtAns(cached)))
 					continue
 				}
 			}
@@ -100,14 +96,14 @@ func cmdQuizSolve(args []string) error {
 			ans, err := solveOne(cfg, qq, kind)
 			if err != nil {
 				failed++
-				logf("  %s %v", qq.QID, err)
+				logErr("%s 失败：%v", dim(qq.QID), err)
 				continue
 			}
 			storeAnswer(bank, qq, kind, ans)
 			raw, _ := jsonMarshal(ans)
 			answers[key][qq.QID] = Answer(raw)
 			ok++
-			logf("  %s %s -> %v", qq.QID, kind, ans)
+			logf("%s %s -> %s", dim(qq.QID), kindColor(kind), bold(fmtAns(ans)))
 			sleepSec(float64(cfg.Quiz.DelayMs) / 1000.0)
 		}
 	}
@@ -118,14 +114,14 @@ func cmdQuizSolve(args []string) error {
 	if err := saveBank(bank); err != nil {
 		return err
 	}
-	logf("作答 %d 题，成功 %d（题库命中 %d），失败 %d，已写 state/answers.json", total, ok, hits, failed)
+	logf("作答 %d 题，成功 %d（题库复用 %d），失败 %d，答案已写入 state/quiz/answers.json", total, ok, hits, failed)
 
 	if cfg.Quiz.AutoSubmit && only < 0 {
-		logf("开始交卷…")
-		return cmdQuizSubmit(-1)
+		logf("开始交卷")
+		return cmdQuizSubmit(-1, false)
 	}
 	if ok > 0 {
-		fmt.Println("下一步：hsc quiz submit  （检查一下 answers.json 再交）")
+		outln("检查 answers.json 后执行: hsc quiz submit")
 	}
 	return nil
 }
@@ -145,9 +141,11 @@ func solveOne(cfg *Config, q Question, kind string) (any, error) {
 			// 输出被 max_tokens 截断时自动放宽，后续题目也沿用这个上限
 			if strings.Contains(err.Error(), "finish_reason=length") && cfg.LLM.MaxTokens < 8192 {
 				cfg.LLM.MaxTokens *= 2
-				logf("  输出被截断，max_tokens 调到 %d 重试", cfg.LLM.MaxTokens)
+				logf("输出被截断，将 max_tokens 调整为 %d 后重试", cfg.LLM.MaxTokens)
 			}
-			sleepSec(1)
+			if i+1 < attempts {
+				sleepSec(1)
+			}
 			continue
 		}
 		ans, perr := parseAnswer(out, kind)

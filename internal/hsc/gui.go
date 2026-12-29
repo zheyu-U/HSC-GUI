@@ -314,7 +314,7 @@ func LoginPassword(username, password, code string) (LoginResult, error) {
 		return LoginResult{}, fmt.Errorf("验证码是 4 位数字，请按图片输入")
 	}
 
-	res, err := submitLogin(sess.c, sess.lt, sess.execution, username, password, code)
+	res, err := submitLogin(sess.c, sess.lt, sess.execution, username, password, code, "")
 	if err != nil {
 		return LoginResult{}, fmt.Errorf("提交登录失败: %w", err)
 	}
@@ -324,7 +324,7 @@ func LoginPassword(username, password, code string) (LoginResult, error) {
 
 	if !res.OK {
 		if res.Need2FA {
-			return LoginResult{Message: "该账号需要企业微信二次验证，本版本不支持自动处理", Need2FA: true}, nil
+			return LoginResult{Message: "平台要求动态验证码，请用扫码方式登录", Need2FA: true}, nil
 		}
 		msg := res.Message
 		if msg == "" {
@@ -455,7 +455,7 @@ type CheckResult struct {
 	Message   string `json:"message"`
 }
 
-// CheckSession 用当前 cookie 做站点校验；没有课程配置时只确认本地登录态。
+// CheckSession 用当前 cookie 请求课程章节，未选课时用课程列表验证会话。
 func CheckSession() (CheckResult, error) {
 	if err := InitState(); err != nil {
 		return CheckResult{}, err
@@ -466,10 +466,14 @@ func CheckSession() (CheckResult, error) {
 	}
 	t, ok := loadTargetIfExists()
 	if !ok {
+		courses, err := fetchCourseList(c)
+		if err != nil {
+			return CheckResult{Checked: true, Message: "站点校验失败: " + err.Error()}, nil
+		}
 		return CheckResult{
 			OK:      true,
-			Checked: false,
-			Message: "本地登录态存在；未配置课程，未做站点校验（CLI: hsc check）",
+			Checked: true,
+			Message: fmt.Sprintf("会话有效，课程列表返回 %d 门课程", len(courses)),
 		}, nil
 	}
 	chapters, size, err := verifySite(c, t)
@@ -637,7 +641,7 @@ func ListCourses(refresh bool) ([]CourseItem, error) {
 	return list, nil
 }
 
-// SelectCourse 按列表序号选课：写 state/course/target.json，必要时重抓课程结构。
+// SelectCourse 按界面所读的课程列表序号选课，必要时刷新两份快照。
 func SelectCourse(index int) (CourseDetail, error) {
 	if err := InitState(); err != nil {
 		return CourseDetail{}, err
@@ -646,10 +650,17 @@ func SelectCourse(index int) (CourseDetail, error) {
 	if err := loadSession(c); err != nil {
 		return CourseDetail{}, fmt.Errorf("未登录，先完成登录再选择课程")
 	}
-	if _, err := switchCourseOpt(c, index, false); err != nil {
-		return CourseDetail{}, fmt.Errorf("选择课程失败: %w", err)
+	courses, err := loadCourseList(c, false)
+	if err != nil {
+		return CourseDetail{}, fmt.Errorf("读取课程列表失败: %w", err)
 	}
-	return buildCourseDetail()
+	if index < 1 || index > len(courses) {
+		return CourseDetail{}, fmt.Errorf("找不到所选课程，请刷新课程列表后重试")
+	}
+	item := courses[index-1]
+	return selectCourseTarget(c, Target{
+		Name: item.Name, CourseID: item.CourseID, ClazzID: item.ClazzID, CPI: item.CPI,
+	}, false)
 }
 
 // ForgetCredentials 删除本机保存的账号凭据，不动当前登录态。
@@ -670,7 +681,7 @@ func ForgetCredentials() (SessionInfo, error) {
 	return info, nil
 }
 
-// SelectCourseByURL 从课程链接选课：解析 courseid/clazzid/cpi/enc，写 target.json 后抓结构。
+// SelectCourseByURL 从课程链接选课：刷新两份快照后保存课程参数。
 func SelectCourseByURL(raw string) (CourseDetail, error) {
 	if err := InitState(); err != nil {
 		return CourseDetail{}, err
@@ -683,17 +694,39 @@ func SelectCourseByURL(raw string) (CourseDetail, error) {
 	if err := loadSession(c); err != nil {
 		return CourseDetail{}, fmt.Errorf("未登录，先完成登录再选择课程")
 	}
+	return selectCourseTarget(c, t, true)
+}
+
+func sameCourse(a, b Target) bool {
+	return a.CourseID == b.CourseID && a.ClazzID == b.ClazzID
+}
+
+// selectCourseTarget 在课程和教学班都一致时复用缓存。scan.json 只记录课程 ID，
+// 教学班归属要一起核对 course.json 中的 Target。
+func selectCourseTarget(c *Client, t Target, forceRefresh bool) (CourseDetail, error) {
+	var snap CourseSnapshot
+	useCache := !forceRefresh && readJSON(statePath("course.json"), &snap) == nil && sameCourse(snap.Target, t)
+	if useCache {
+		_, err := loadScanFor(t)
+		useCache = err == nil
+	}
+	if !useCache {
+		if _, _, err := refreshCourse(c, t, false); err != nil {
+			return CourseDetail{}, fmt.Errorf("选课时刷新课程失败: %w", err)
+		}
+	}
 	if err := writeJSON(statePath("target.json"), t); err != nil {
 		return CourseDetail{}, fmt.Errorf("保存课程参数失败: %w", err)
-	}
-	if _, err := crawlCourse(c, t); err != nil {
-		return CourseDetail{}, fmt.Errorf("按链接选课失败: %w", err)
 	}
 	return buildCourseDetail()
 }
 
-// RefreshCourse 对当前课程重新抓取章节与任务点，写入 state/course/course.json。
+// RefreshCourse 重新抓取章节和附件，同时更新课程快照与扫描结果。
 func RefreshCourse() (CourseDetail, error) {
+	return reloadCourse("抓取课程结构")
+}
+
+func reloadCourse(action string) (CourseDetail, error) {
 	if err := InitState(); err != nil {
 		return CourseDetail{}, err
 	}
@@ -703,10 +736,10 @@ func RefreshCourse() (CourseDetail, error) {
 	}
 	c := newClient(NewJar())
 	if err := loadSession(c); err != nil {
-		return CourseDetail{}, fmt.Errorf("未登录，先完成登录再抓取课程结构")
+		return CourseDetail{}, fmt.Errorf("未登录，先完成登录再%s", action)
 	}
-	if _, err := crawlCourse(c, t); err != nil {
-		return CourseDetail{}, fmt.Errorf("抓取课程结构失败: %w", err)
+	if _, _, err := refreshCourse(c, t, false); err != nil {
+		return CourseDetail{}, fmt.Errorf("%s失败: %w", action, err)
 	}
 	return buildCourseDetail()
 }
@@ -741,7 +774,11 @@ func buildCourseDetail() (CourseDetail, error) {
 		return out, nil
 	}
 	out.HasCourse = true
-	out.Stale = snap.Target.CourseID != "" && snap.Target.CourseID != t.CourseID
+	if !sameCourse(snap.Target, t) {
+		out.Stale = true
+		out.Message = "课程快照属于另一门课或教学班，请重新抓取课程结构。"
+		return out, nil
+	}
 
 	chapterIndex := make(map[string]int, len(snap.Chapters))
 	chapters := make([]CourseChapter, 0, len(snap.Chapters))
@@ -799,14 +836,12 @@ func buildCourseDetail() (CourseDetail, error) {
 	}
 
 	// 文档任务来自 scan.json；没有扫描过或缓存属于另一门课时，界面上提示先扫描。
-	var scan ScanResult
-	scanReady := readJSON(statePath("scan.json"), &scan) == nil &&
-		(scan.CourseID == "" || scan.CourseID == t.CourseID)
-	out.DocScanned = scanReady
+	scan, scanErr := loadScanFor(t)
+	out.DocScanned = scanErr == nil
 	docsPassed := 0
-	if scanReady {
+	if out.DocScanned {
 		for _, r := range scan.Rows {
-			if !isDocTaskRow(r) {
+			if !isDocPoint(r) {
 				continue
 			}
 			ci := chapterIndex[r.Chapter]
@@ -836,12 +871,9 @@ func buildCourseDetail() (CourseDetail, error) {
 		FetchedAt:     snap.FetchedAt,
 	}
 
-	switch {
-	case len(snap.Videos) == 0 && len(snap.Works) == 0:
+	if len(snap.Videos) == 0 && len(snap.Works) == 0 && len(out.Docs) == 0 {
 		out.Message = "课程结构里没有任务点，可能页面结构变了，可以重新抓取。"
-	case out.Stale:
-		out.Message = "课程结构缓存属于另一门课，点“抓取课程结构”重新拉取。"
-	default:
+	} else {
 		out.Message = "课程结构已加载。"
 	}
 	return out, nil
@@ -950,9 +982,9 @@ func StartPlay(objectID string, speed float64, limit int, tickSec float64, allow
 		reset()
 		return PlayStartResult{}, fmt.Errorf("还没有抓取课程结构，先点“抓取课程结构”")
 	}
-	if snap.Target.CourseID != "" && snap.Target.CourseID != t.CourseID {
+	if !sameCourse(snap.Target, t) {
 		reset()
-		return PlayStartResult{}, fmt.Errorf("课程结构缓存属于另一门课，先点“抓取课程结构”重新拉取")
+		return PlayStartResult{}, fmt.Errorf("课程快照属于另一门课或教学班，请重新抓取课程结构")
 	}
 	c := newClient(NewJar())
 	if err := loadSession(c); err != nil {
@@ -1010,27 +1042,24 @@ func StartPlay(objectID string, speed float64, limit int, tickSec float64, allow
 		emit(PlayEvent{State: "starting", Message: startMsg, Total: len(todo)})
 
 		ok, fail, skipped := 0, 0, 0
-		for i, v := range todo {
-			if isPlayCancelled(cancel) {
-				emit(PlayEvent{State: "cancelled", Message: fmt.Sprintf("已停止播放，通过 %d，失败 %d，跳过 %d", ok, fail, skipped), Ok: ok, Fail: fail, Skipped: skipped})
-				return
-			}
-			oriented := v
+		playItem := func(index int, v VideoPoint) error {
 			if os.Getenv("HSC_SKIP_REFRESH") == "" {
-				if fresh, err := refreshedVideo(c, t, oriented); err == nil {
-					oriented = fresh
-					if oriented.IsPassed {
-						markSnapshotPassed(oriented.ObjectID)
-						skipped++
-						emit(PlayEvent{State: "skipped", Message: "服务端标记已通过，跳过：" + oriented.Title, ObjectID: oriented.ObjectID, Title: oriented.Title, Index: i + 1, Total: len(todo), Percent: 100, SpeedLimited: speedLimited(oriented.OtherInfo), Ok: ok, Fail: fail, Skipped: skipped})
-						continue
-					}
+				if fresh, err := refreshedVideo(c, t, v); err == nil {
+					v = fresh
 				}
 			}
-			emit(PlayEvent{State: "video", Message: "开始播放：" + oriented.Title, ObjectID: oriented.ObjectID, Title: oriented.Title, Index: i + 1, Total: len(todo), Duration: float64(oriented.AttDuration), SpeedLimited: speedLimited(oriented.OtherInfo), Ok: ok, Fail: fail, Skipped: skipped})
-
-			index := i + 1
-			passed, err := playVideoGUI(c, t, oriented, speed, tickSec, allowLimited, cancel, func(played, dur float64) {
+			if isPlayCancelled(cancel) {
+				return errPlayCancelled
+			}
+			limited := speedLimited(v.OtherInfo)
+			if v.IsPassed {
+				markSnapshotPassed(t, v.ObjectID)
+				skipped++
+				emit(PlayEvent{State: "skipped", Message: "服务端标记已通过，跳过：" + v.Title, ObjectID: v.ObjectID, Title: v.Title, Index: index, Total: len(todo), Percent: 100, SpeedLimited: limited, Ok: ok, Fail: fail, Skipped: skipped})
+				return nil
+			}
+			emit(PlayEvent{State: "video", Message: "开始播放：" + v.Title, ObjectID: v.ObjectID, Title: v.Title, Index: index, Total: len(todo), Duration: float64(v.AttDuration), SpeedLimited: limited, Ok: ok, Fail: fail, Skipped: skipped})
+			passed, err := playVideoGUI(c, t, v, speed, tickSec, allowLimited, cancel, func(played, dur float64) {
 				percent := 0.0
 				if dur > 0 {
 					percent = math.Round(played/dur*1000) / 10
@@ -1038,20 +1067,31 @@ func StartPlay(objectID string, speed float64, limit int, tickSec float64, allow
 				if percent > 100 {
 					percent = 100
 				}
-				emit(PlayEvent{State: "progress", Message: "正在播放：" + oriented.Title, ObjectID: oriented.ObjectID, Title: oriented.Title, Index: index, Total: len(todo), Percent: percent, Played: played, Duration: dur, SpeedLimited: speedLimited(oriented.OtherInfo), Ok: ok, Fail: fail, Skipped: skipped})
+				emit(PlayEvent{State: "progress", Message: "正在播放：" + v.Title, ObjectID: v.ObjectID, Title: v.Title, Index: index, Total: len(todo), Percent: percent, Played: played, Duration: dur, SpeedLimited: limited, Ok: ok, Fail: fail, Skipped: skipped})
 			})
-			switch {
-			case errors.Is(err, errPlayCancelled):
-				emit(PlayEvent{State: "cancelled", Message: fmt.Sprintf("已停止播放，通过 %d，失败 %d，跳过 %d", ok, fail, skipped), Ok: ok, Fail: fail, Skipped: skipped})
-				return
-			case err != nil:
-				fail++
-				emit(PlayEvent{State: "failed", Message: "播放失败：" + oriented.Title + "（" + err.Error() + "）", ObjectID: oriented.ObjectID, Title: oriented.Title, Index: index, Total: len(todo), Ok: ok, Fail: fail, Skipped: skipped})
-			case passed:
+			if passed {
 				ok++
-				markSnapshotPassed(oriented.ObjectID)
-				emit(PlayEvent{State: "passed", Message: "已通过：" + oriented.Title, ObjectID: oriented.ObjectID, Title: oriented.Title, Index: index, Total: len(todo), Percent: 100, Duration: float64(oriented.AttDuration), Ok: ok, Fail: fail, Skipped: skipped})
+				markSnapshotPassed(t, v.ObjectID)
+				emit(PlayEvent{State: "passed", Message: "已通过：" + v.Title, ObjectID: v.ObjectID, Title: v.Title, Index: index, Total: len(todo), Percent: 100, Duration: float64(v.AttDuration), Ok: ok, Fail: fail, Skipped: skipped})
 			}
+			return err
+		}
+		waitForReady := func(count int, seconds float64) bool {
+			emit(PlayEvent{State: "waiting", Message: fmt.Sprintf("%d 个视频尚未就绪，%.0f 秒后重试", count, seconds), Total: len(todo), Ok: ok, Fail: fail, Skipped: skipped})
+			return !sleepPlay(seconds, cancel)
+		}
+		emitFailed := func(index int, v VideoPoint, err error) {
+			fail++
+			message := "播放失败：" + v.Title + "（" + err.Error() + "）"
+			var notReady *notReadyError
+			if errors.As(err, &notReady) {
+				message += "，稍后再试"
+			}
+			emit(PlayEvent{State: "failed", Message: message, ObjectID: v.ObjectID, Title: v.Title, Index: index, Total: len(todo), Ok: ok, Fail: fail, Skipped: skipped})
+		}
+		if !playVideoQueue(todo, playItem, cancel, waitForReady, emitFailed) {
+			emit(PlayEvent{State: "cancelled", Message: fmt.Sprintf("已停止播放，通过 %d，失败 %d，跳过 %d", ok, fail, skipped), Ok: ok, Fail: fail, Skipped: skipped})
+			return
 		}
 		emit(PlayEvent{State: "finished", Message: fmt.Sprintf("播放结束：通过 %d，失败 %d，跳过 %d", ok, fail, skipped), Total: len(todo), Ok: ok, Fail: fail, Skipped: skipped})
 	}()
@@ -1063,11 +1103,50 @@ func StartPlay(objectID string, speed float64, limit int, tickSec float64, allow
 	}, nil
 }
 
+// playVideoQueue 先处理可以播放的任务，再按上游的等待轮数重试尚未就绪的视频。
+func playVideoQueue(videos []VideoPoint, play func(int, VideoPoint) error, cancel <-chan struct{}, waitForReady func(int, float64) bool, onFail func(int, VideoPoint, error)) bool {
+	pending := make([]int, len(videos))
+	for i := range pending {
+		pending[i] = i
+	}
+	wait := 60.0
+	for round := 0; len(pending) > 0; round++ {
+		var deferred []int
+		for _, i := range pending {
+			if isPlayCancelled(cancel) {
+				return false
+			}
+			err := play(i+1, videos[i])
+			var notReady *notReadyError
+			if round == 0 && !errors.Is(err, errPlayCancelled) && !errors.As(err, &notReady) && playErrRetryable(err) {
+				if sleepPlay(2, cancel) {
+					return false
+				}
+				err = play(i+1, videos[i])
+			}
+			switch {
+			case errors.Is(err, errPlayCancelled) || isPlayCancelled(cancel):
+				return false
+			case errors.As(err, &notReady) && round < notReadyRounds:
+				deferred = append(deferred, i)
+			case err != nil:
+				onFail(i+1, videos[i], err)
+			}
+		}
+		pending = deferred
+		if len(pending) > 0 && !waitForReady(len(pending), wait) {
+			return false
+		}
+		wait *= 2
+	}
+	return true
+}
+
 // CancelPlay 停止正在进行的播放；当前这一次上报完成后生效。
 func CancelPlay() {
 	playMu.Lock()
+	defer playMu.Unlock()
 	cancel := playCancel
-	playMu.Unlock()
 	if cancel == nil {
 		return
 	}
@@ -1206,12 +1285,12 @@ func playVideoGUI(c *Client, t Target, v VideoPoint, speed float64, tickSec floa
 
 // markSnapshotPassed 把已通过的视频状态写回 course.json 缓存。
 // 只在服务端明确返回 isPassed=true 后调用，CLI 会按这个状态跳过已完成任务点。
-func markSnapshotPassed(objectID string) {
+func markSnapshotPassed(t Target, objectID string) {
 	if objectID == "" {
 		return
 	}
 	var snap CourseSnapshot
-	if err := readJSON(statePath("course.json"), &snap); err != nil {
+	if err := readJSON(statePath("course.json"), &snap); err != nil || !sameCourse(snap.Target, t) {
 		return
 	}
 	changed := false
@@ -1228,28 +1307,18 @@ func markSnapshotPassed(objectID string) {
 
 // ---- 文档任务 ----
 
-// isDocTaskRow 与上游 cmdDoc 的过滤条件一致：文档附件才处理。
-func isDocTaskRow(r ScanRow) bool {
-	return strings.Contains(r.Module, "insertdoc") || r.Type == "document"
+// ScanCourse 用上游的统一刷新更新扫描结果和课程快照。
+func ScanCourse() (CourseDetail, error) {
+	return reloadCourse("扫描文档任务")
 }
 
-// ScanCourse 逐章扫描附件（上游 scan 能力），结果写入 state/course/scan.json。
-func ScanCourse() (CourseDetail, error) {
-	if err := InitState(); err != nil {
-		return CourseDetail{}, err
+// loadCourseScan 核对 CLI 扫描结果以及可用快照的教学班归属。
+func loadCourseScan(t Target) (*ScanResult, error) {
+	var snap CourseSnapshot
+	if readJSON(statePath("course.json"), &snap) == nil && !sameCourse(snap.Target, t) {
+		return nil, fmt.Errorf("课程快照属于另一门课或教学班，请重新扫描课程附件")
 	}
-	t, err := loadTarget()
-	if err != nil {
-		return CourseDetail{}, fmt.Errorf("还没有选择课程，先在课程列表里选一门")
-	}
-	c := newClient(NewJar())
-	if err := loadSession(c); err != nil {
-		return CourseDetail{}, fmt.Errorf("未登录，先完成登录再扫描文档任务")
-	}
-	if _, err := scanCourse(c, t); err != nil {
-		return CourseDetail{}, fmt.Errorf("扫描文档任务失败: %w", err)
-	}
-	return buildCourseDetail()
+	return loadScanFor(t)
 }
 
 // CompleteDocsResult 完成文档的结果：服务器口径的完成/跳过/失败数量，加上刷新后的课程详情。
@@ -1266,51 +1335,31 @@ type CompleteDocsResult struct {
 func countPendingDocs(scan *ScanResult) int {
 	pending := 0
 	for _, r := range scan.Rows {
-		if isDocTaskRow(r) && !r.IsPassed {
+		if isDocPoint(r) && !r.IsPassed {
 			pending++
 		}
 	}
 	return pending
 }
 
-// markDocRowsPassed 把还没完成的文档行标记成已完成（只用于“服务器确认全部完成”的情况：
-// 平台卡片不回写 isPassed 时，靠本地标记让列表和进度对得上；重新扫描会以平台状态为准）。
-func markDocRowsPassed(scan *ScanResult) int {
-	marked := 0
-	for i := range scan.Rows {
-		if isDocTaskRow(scan.Rows[i]) && !scan.Rows[i].IsPassed {
-			scan.Rows[i].IsPassed = true
-			marked++
-		}
-	}
-	return marked
-}
+var reDocDone = regexp.MustCompile(`(?m)^(?:\[[0-9:]+\] )?(?:完成 (\d+)，跳过 (\d+)，失败 (\d+)|文档任务点已全部完成，跳过 (\d+) 个)`)
 
 // parseDocLog 从 gcli.log 的新增内容里读最后一行“完成 X，跳过 Y，失败 Z”。
 // 上游 cmdDoc 不返回数量，只写日志，所以这里按日志口径给界面反馈。
 func parseDocLog(text string) (done, skipped, failed int, ok bool) {
-	pattern := regexp.MustCompile(`完成 (\d+)，跳过 (\d+)，失败 (\d+)`)
-	matches := pattern.FindAllStringSubmatch(text, -1)
+	matches := reDocDone.FindAllStringSubmatch(text, -1)
 	if len(matches) == 0 {
 		return 0, 0, 0, false
 	}
 	last := matches[len(matches)-1]
+	if last[4] != "" {
+		skipped, _ = strconv.Atoi(last[4])
+		return 0, skipped, 0, true
+	}
 	done, _ = strconv.Atoi(last[1])
 	skipped, _ = strconv.Atoi(last[2])
 	failed, _ = strconv.Atoi(last[3])
 	return done, skipped, failed, true
-}
-
-// readAppendedLog 读取 gcli.log 从 offset 之后新增的内容，并返回新的 offset。
-func readAppendedLog(offset int64) (string, int64) {
-	data, err := os.ReadFile(statePath("gcli.log"))
-	if err != nil {
-		return "", offset
-	}
-	if int64(len(data)) < offset {
-		offset = 0
-	}
-	return string(data[offset:]), int64(len(data))
 }
 
 // CompleteDocs 完成未完成的文档任务（上游 cmdDoc），完成后重新扫描刷新状态。
@@ -1323,7 +1372,7 @@ func CompleteDocs() (CompleteDocsResult, error) {
 	if err != nil {
 		return CompleteDocsResult{}, fmt.Errorf("还没有选择课程，先在课程列表里选一门")
 	}
-	scan, err := loadScanFor(t)
+	scan, err := loadCourseScan(t)
 	if err != nil {
 		return CompleteDocsResult{}, fmt.Errorf("还没有扫描文档任务，先点“扫描文档任务”")
 	}
@@ -1335,55 +1384,36 @@ func CompleteDocs() (CompleteDocsResult, error) {
 		}
 		return CompleteDocsResult{Detail: detail, Message: "没有未完成的文档任务"}, nil
 	}
-	before, _ := os.Stat(statePath("gcli.log"))
-	offset := int64(0)
-	if before != nil {
-		offset = before.Size()
-	}
+	mark := markTaskLog()
 	if err := cmdDoc(nil); err != nil {
 		return CompleteDocsResult{}, fmt.Errorf("完成文档任务失败: %w", err)
 	}
-	done, skipped, failed, counted := parseDocLog(func() string {
-		chunk, _ := readAppendedLog(offset)
-		return chunk
-	}())
+	done, skipped, failed, counted := parseDocLog(mark.appended())
 	c := newClient(NewJar())
 	if err := loadSession(c); err != nil {
 		return CompleteDocsResult{}, fmt.Errorf("文档任务已处理，但读取登录态失败，请重新登录后确认状态")
 	}
-	if _, err := scanCourse(c, t); err != nil {
+	_, fresh, err := refreshCourse(c, t, false)
+	if err != nil {
 		return CompleteDocsResult{}, fmt.Errorf("文档任务已处理，但重新扫描失败: %w；可以稍后点“重新扫描”确认状态", err)
 	}
 	detail, err := buildCourseDetail()
 	if err != nil {
 		return CompleteDocsResult{}, err
 	}
-	afterPending := pending
-	if fresh, err := loadScanFor(t); err == nil {
-		afterPending = countPendingDocs(fresh)
-		// 服务器确认全部完成、但平台卡片没回写 isPassed 时，本地标记成已完成，
-		// 让列表和进度立刻对上（重新扫描会重新以平台状态为准）。
-		if done > 0 && done >= pending && afterPending > 0 {
-			if marked := markDocRowsPassed(fresh); marked > 0 {
-				if err := writeJSON(statePath("scan.json"), fresh); err == nil {
-					if rebuilt, err := buildCourseDetail(); err == nil {
-						detail = rebuilt
-					}
-					afterPending = countPendingDocs(fresh)
-				}
-			}
-		}
-	}
+	afterPending := countPendingDocs(fresh)
 	res := CompleteDocsResult{Detail: detail, Done: done, Skipped: skipped, Failed: failed, Pending: afterPending}
 	switch {
 	case done > 0 && afterPending == 0:
 		res.Message = fmt.Sprintf("服务器确认完成 %d 个文档，列表已标记完成", done)
 	case done > 0:
-		res.Message = fmt.Sprintf("服务器确认完成 %d 个文档；列表状态还没更新（平台有时延迟），稍后点“重新扫描”确认", done)
+		res.Message = fmt.Sprintf("服务器确认完成 %d 个文档，列表状态还没更新（平台有时延迟），稍后点“重新扫描”确认", done)
 	case failed > 0:
 		res.Message = fmt.Sprintf("服务器没有接受完成请求（失败 %d 个）；稍后重试，或去网页版点开几篇看看", failed)
 	case !counted:
 		res.Message = "请求已发出，但没读到完成数量；点“重新扫描”确认状态"
+	case skipped > 0:
+		res.Message = fmt.Sprintf("平台确认跳过 %d 个文档，稍后点“重新扫描”确认状态", skipped)
 	default:
 		res.Message = fmt.Sprintf("这次没有文档被处理（未完成 %d 个）", afterPending)
 	}
@@ -1450,6 +1480,13 @@ func loadQuizCache() map[string]Quiz {
 	return cache
 }
 
+func quizMatchesCourse(q Quiz, t Target) bool {
+	page := targetFromURL(q.PageURL)
+	courseID := firstNonEmpty(page.CourseID, q.Hidden["courseId"], q.Hidden["courseid"])
+	clazzID := firstNonEmpty(page.ClazzID, q.Hidden["clazzId"], q.Hidden["clazzid"])
+	return !snapshotCourseMismatch(courseID, t) && (clazzID == "" || clazzID == t.ClazzID)
+}
+
 // GetQuizOverview 读取课程附件扫描结果与抓题缓存，生成作业/测验列表。
 // 不发起网络请求；题目本身用 GetQuizQuestions 按需取。
 func GetQuizOverview() (QuizOverview, error) {
@@ -1466,7 +1503,7 @@ func GetQuizOverview() (QuizOverview, error) {
 // buildQuizOverview 是 GetQuizOverview 的本地部分，单独拆出来方便测试。
 func buildQuizOverview(t Target) (QuizOverview, error) {
 	out := QuizOverview{Items: []QuizListItem{}}
-	scan, err := loadScanFor(t)
+	scan, err := loadCourseScan(t)
 	if err != nil {
 		out.Message = "还没有扫描课程附件。点“扫描课程附件”后就能看到作业与测验列表。"
 		return out, nil
@@ -1499,7 +1536,7 @@ func buildQuizOverview(t Target) (QuizOverview, error) {
 			ChapterID:    r.Chapter,
 			ChapterIndex: chapterIndex[r.Chapter],
 		}
-		if q, ok := cache[r.WorkID]; ok {
+		if q, ok := cache[r.WorkID]; ok && quizMatchesCourse(q, t) {
 			item.Fetched = true
 			item.QuestionCount = len(q.Questions)
 			out.FetchedCount++
@@ -1529,7 +1566,7 @@ func DumpQuizzes() (QuizOverview, error) {
 	if err != nil {
 		return QuizOverview{}, fmt.Errorf("还没有选择课程，先在课程列表里选一门")
 	}
-	if _, err := loadScanFor(t); err != nil {
+	if _, err := loadCourseScan(t); err != nil {
 		return QuizOverview{}, fmt.Errorf("还没有扫描课程附件，先点“扫描课程附件”")
 	}
 	if err := cmdQuizDump(); err != nil {

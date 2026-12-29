@@ -37,7 +37,7 @@ func loadCaptchaModel() (*captchaModel, error) {
 		Samples [][]json.RawMessage `json:"samples"`
 	}
 	if err := json.Unmarshal(modelJSON, &raw); err != nil {
-		return nil, fmt.Errorf("解析验证码模型失败: %w", err)
+		return nil, fmt.Errorf("解析验证码模型失败：%w", err)
 	}
 	m := &captchaModel{N: raw.N}
 	if m.N == 0 {
@@ -83,10 +83,10 @@ type inkCanvas struct {
 func buildInkCanvas(gifData []byte, maxFrames int) (*inkCanvas, int, error) {
 	g, err := gif.DecodeAll(bytes.NewReader(gifData))
 	if err != nil {
-		return nil, 0, fmt.Errorf("GIF 解码失败: %w", err)
+		return nil, 0, fmt.Errorf("GIF 解码失败：%w", err)
 	}
 	if len(g.Image) == 0 {
-		return nil, 0, fmt.Errorf("GIF 没有帧")
+		return nil, 0, fmt.Errorf("GIF 无帧数据")
 	}
 	n := len(g.Image)
 	if n > maxFrames {

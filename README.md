@@ -6,7 +6,7 @@ hsc 课程助手是 [hust-smartcourse-cli](https://github.com/xcdoge/hust-smartc
 
 - 产物：`hsc-gui.exe`，单文件（约 13 MB），前端资源打包在内，不需要另外装运行时
 - 平台：Windows 10 / 11（依赖系统自带的 WebView2）
-- 当前版本：**1.0.0-beta**
+- 当前版本 **1.0.1**。[发布说明](docs/release-1.0.1.md)
 - 和 hust-smartcourse-cli 共用同一份 `state/`：命令行登录过，GUI 直接能用，反过来也一样
 
 ## 界面
@@ -26,9 +26,9 @@ hsc 课程助手是 [hust-smartcourse-cli](https://github.com/xcdoge/hust-smartc
 ## 能做什么
 
 - **登录**：扫码或账号密码；登录态失效自动回登录页
-- **课程**：一次列出全部课程，点任意一行即加载课程结构
+- **课程**：一次列出全部课程和教学班，进入课程时一并加载课程结构与附件
 - **视频任务**：按章节折叠，一键播未完成或单条播；倍速 1–25、上报间隔 1–30 秒可调；
-  单个任务点没过会标红「失败」，一轮结束给通过 / 失败统计并发系统通知
+  转码中的视频在其他视频处理后重试，失败的任务点会标红。一轮结束给通过 / 失败统计并发系统通知
 - **文档任务**：扫描全部文档，一键完成未完成文档，结果按服务器确认的数量报告
 - **作业与测验**：自动扫描附件、抓取题目、自动答题、二次确认后交卷、查看批阅结果和题库
 - **自动答题**：把题目交给 AI 模型（默认 DeepSeek `deepseek-flash`）作答，答案只保存在本机；
@@ -38,14 +38,16 @@ hsc 课程助手是 [hust-smartcourse-cli](https://github.com/xcdoge/hust-smartc
 
 ## 下载与运行
 
-1. 到 [Releases](https://github.com/zheyu-U/HSC-GUI/releases) 下载最新的 `hsc-gui.exe`
+1. 到 [Releases](https://github.com/zheyu-U/HSC-GUI/releases) 下载最新的 `hsc-gui_*_windows_amd64.exe`
 2. 放进一个单独的文件夹再双击运行——`state/` 会生成在 exe 旁边，换文件夹等于换一份数据
 3. 首页点「开始刷课吧」→ 扫码登录 → 选课
 4. 课程页三块当标签页用：视频任务 / 文档任务 / 作业与测验
 
-要用自动答题，先在「测验设置」里勾上「启用自动答题」并填 DeepSeek 的 API Key：
-Key 到 <https://platform.deepseek.com/api_keys> 申请，接口地址和模型已经预填好，
-只想用通用模型就保持 `deepseek-flash`。
+升级时先退出程序，把新版 exe 放进原来的文件夹，保留 `state/`。如果要沿用旧快捷方式，把新版改成旧版的文件名后再替换。
+
+要用自动答题，先在「测验设置」里勾上「启用自动答题」并填 DeepSeek API Key。
+接口地址和模型已经预填好，使用默认模型可保持 `deepseek-flash`。
+答案在整轮答题结束时保存，提前退出程序会丢失当轮尚未保存的答案。[申请 API Key](https://platform.deepseek.com/api_keys)
 
 ## 真实分发测试（1.0.0-beta）
 
@@ -104,9 +106,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\sync-upstream.ps
 
 ## 和上游的关系
 
+当前内置上游 CLI `v1.6.0`（`bb43ec6`）。同步脚本默认取这个发布标签。[上游发布源码](https://github.com/xcdoge/hust-smartcourse-cli/tree/bb43ec6cf7f09ba6f8b21323d7ac988a7557306a)
+
 本仓库只做编排和展示，不 fork 业务逻辑：协议细节（CAS 登录、播放签名、交卷端点、限速判断）
 全部留在上游代码里，以功能白名单的方式 vendor 到 `internal/hsc/`，GUI 适配集中在
-`internal/hsc/gui.go` 等新文件。上游更新后重跑同步脚本，适配文件不受影响。
+`internal/hsc/gui.go` 等文件。更新上游时用 `-Ref` 指定新标签，在适配层接入上游的接口变化。
 `state/` 布局、加密凭据格式与 hust-smartcourse 命令行完全一致。
 
 工程约定、页面结构、构建与提交规范都写在 [AGENTS.md](AGENTS.md)，
@@ -123,5 +127,5 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\sync-upstream.ps
 ## 数据放在哪
 
 `state/` 全部在本机 exe 旁边：`auth/` 登录 cookie 与加密凭据、`course/` 课程与扫描缓存、
-`quiz/` 题目、答案和题库、`config.toml` 测验设置。release 版不写日志文件；
-debug 版只记接口调用与播放明细，不记密码、cookie、API Key 和验证码识别结果。
+`quiz/` 题目、答案和题库、`config.toml` 测验设置。文档与交卷的结果统计来自上游的
+`state/logs/gcli.log`。debug 版额外记录接口调用与播放明细，密码、cookie、API Key 和验证码识别结果不写入调试日志。

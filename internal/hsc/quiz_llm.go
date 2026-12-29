@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -40,7 +41,7 @@ type chatResponse struct {
 // 空内容时能说清楚原因，而不是只报「模型返回空」
 func emptyReason(cr chatResponse) string {
 	if len(cr.Choices) == 0 {
-		return "接口没有返回 choices"
+		return "接口未返回选项列表"
 	}
 	c := cr.Choices[0]
 	why := "content 为空"
@@ -48,10 +49,10 @@ func emptyReason(cr chatResponse) string {
 		why += "，finish_reason=" + c.FinishReason
 	}
 	if c.FinishReason == "length" {
-		why += "（输出被 max_tokens 截断，调大 [llm] max_tokens 或换非推理模型)"
+		why += "（输出被 max_tokens 截断，增大 [llm] max_tokens，或改用非推理模型)"
 	}
 	if c.Message.ReasoningContent != "" {
-		why += "（只有 reasoning_content，模型把答案放在思考区了）"
+		why += "（只有 reasoning_content，模型将答案放在思考区）"
 	}
 	return why
 }
@@ -87,16 +88,16 @@ func callLLM(cfg *LLMConfig, system, user string) (string, error) {
 	}
 	var cr chatResponse
 	if err := json.Unmarshal(data, &cr); err != nil {
-		return "", fmt.Errorf("接口返回不是 JSON (HTTP %d): %s", resp.StatusCode, truncate(string(data), 120))
+		return "", fmt.Errorf("接口返回非 JSON（HTTP %d），请检查 base_url 是否为兼容 OpenAI 的接口", resp.StatusCode)
 	}
 	if cr.Error != nil && cr.Error.Message != "" {
-		return "", fmt.Errorf("接口报错: %s", cr.Error.Message)
+		return "", fmt.Errorf("接口返回错误：%s", cr.Error.Message)
 	}
 	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("接口返回 HTTP %d: %s", resp.StatusCode, truncate(string(data), 120))
+		return "", fmt.Errorf("接口返回 HTTP %d，请检查 base_url 与 api_key 配置", resp.StatusCode)
 	}
 	if len(cr.Choices) == 0 {
-		return "", fmt.Errorf("接口没有返回 choices")
+		return "", fmt.Errorf("接口未返回选项列表")
 	}
 	content := strings.TrimSpace(cr.Choices[0].Message.Content)
 	if content == "" {
@@ -113,6 +114,22 @@ const solveSystemPrompt = `你在完成一份课程测验。只输出答案本�
 判断：输出 true 或 false
 填空：输出 JSON 数组，每个空一项，如 ["word1","word2"]
 简答：输出一段不超过 80 字的回答`
+
+// kindColor 题型配色：单选青、多选品红、判断黄、填空绿、简答暗灰
+func kindColor(kind string) string {
+	switch kind {
+	case "choice":
+		return cyan(kind)
+	case "multi":
+		return magenta(kind)
+	case "judge":
+		return yellow(kind)
+	case "fill":
+		return green(kind)
+	default:
+		return dim(kind)
+	}
+}
 
 // questionKind 把题型归一成 choice / multi / judge / fill / essay
 func questionKind(q Question) string {
@@ -178,7 +195,7 @@ var (
 func parseAnswer(raw, kind string) (any, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return nil, fmt.Errorf("模型返回空")
+		return nil, fmt.Errorf("模型返回空内容，请检查 config.toml 中的 model 与 max_tokens")
 	}
 	// 去掉常见的包裹
 	s = strings.Trim(s, "`\"' \n\r\t")
@@ -191,11 +208,11 @@ func parseAnswer(raw, kind string) (any, error) {
 		if m := reLetters.FindString(s); m != "" {
 			return m, nil
 		}
-		return nil, fmt.Errorf("无法解析单选项: %q", truncate(s, 40))
+		return nil, fmt.Errorf("无法解析单选项：%q", truncate(s, 40))
 	case "multi":
 		letters := reLetters.FindAllString(s, -1)
 		if len(letters) == 0 {
-			return nil, fmt.Errorf("无法解析多选项: %q", truncate(s, 40))
+			return nil, fmt.Errorf("无法解析多选项：%q", truncate(s, 40))
 		}
 		// 去重并按字母序
 		seen := map[string]bool{}
@@ -206,6 +223,7 @@ func parseAnswer(raw, kind string) (any, error) {
 				out = append(out, l)
 			}
 		}
+		sort.Strings(out)
 		return strings.Join(out, ""), nil
 	case "judge":
 		low := strings.ToLower(s)
@@ -215,7 +233,7 @@ func parseAnswer(raw, kind string) (any, error) {
 		if strings.Contains(low, "false") || strings.Contains(low, "错") || strings.Contains(low, "错误") {
 			return "false", nil
 		}
-		return nil, fmt.Errorf("无法解析判断项: %q", truncate(s, 40))
+		return nil, fmt.Errorf("无法解析判断题项：%q", truncate(s, 40))
 	case "fill":
 		if m := reJSONArr.FindString(s); m != "" {
 			var arr []string
@@ -234,7 +252,7 @@ func parseAnswer(raw, kind string) (any, error) {
 			}
 		}
 		if len(out) == 0 {
-			return nil, fmt.Errorf("无法解析填空项: %q", truncate(s, 40))
+			return nil, fmt.Errorf("无法解析填空题项：%q", truncate(s, 40))
 		}
 		return out, nil
 	default: // essay

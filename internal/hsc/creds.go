@@ -114,7 +114,7 @@ func loadEncryptedCreds() (*Credentials, error) {
 	data, err4 := base64.StdEncoding.DecodeString(cf.Data)
 	for _, e := range []error{err1, err2, err3, err4} {
 		if e != nil {
-			return nil, fmt.Errorf("凭据文件损坏: %w", e)
+			return nil, fmt.Errorf("凭据文件损坏：%w", e)
 		}
 	}
 	key, err := scrypt.Key(machineMaterial(), salt, 16384, 8, 1, 32)
@@ -132,7 +132,7 @@ func loadEncryptedCreds() (*Credentials, error) {
 	sealed := append(append([]byte{}, data...), tag...)
 	plain, err := gcm.Open(nil, iv, sealed, nil)
 	if err != nil {
-		return nil, fmt.Errorf("解不开（换机器/换用户/被改过）: %w", err)
+		return nil, fmt.Errorf("无法解密（可能更换了机器或用户，或文件被修改）：%w", err)
 	}
 	var out struct {
 		U string `json:"u"`
@@ -160,7 +160,7 @@ func loadPlainCreds() (*Credentials, error) {
 		}
 	}
 	if len(lines) < 2 {
-		return nil, fmt.Errorf("state/cred.txt 需要两行：账号 / 密码")
+		return nil, fmt.Errorf("明文凭据需两行：账号与密码")
 	}
 	return &Credentials{Username: lines[0], Password: lines[1], Source: "plain"}, nil
 }
@@ -173,7 +173,7 @@ func loadCreds() (*Credentials, error) {
 	if c, err := loadPlainCreds(); err == nil {
 		return c, nil
 	}
-	return nil, fmt.Errorf("没有可用凭据。执行 hsc cred save <学号> <密码>，或在 state/cred.txt 写两行")
+	return nil, fmt.Errorf("无可用凭据，请执行 hsc cred save <学号> <密码>")
 }
 
 func migratePlainCreds() (bool, error) {

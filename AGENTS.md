@@ -21,6 +21,7 @@
   “调试信息”入口和一块调试信息（版本、state 目录、最近调用）
 - 登录：扫码 / 账号密码；成功后显示“登录成功”和回首页
 - 课程：整页列出全部课程（不分页），点任意一行加载并进入课程页；进入时没有数据会自动刷新，右上角按钮为“刷新”。列表下面可以粘贴课程链接直接进入
+  同一课程的多个教学班分别列出，以班级尾号区分，选课和课程快照按 `courseId` 与 `clazzId` 匹配。
 - 课程页（原课程主页 + 视频任务 + 文档任务 + 作业与测验合并成一页，三个块共用课程页标题）：
   课程名大标题居中（40px）+ 副标题（任课教师 · 章节数 · 总时长）+ 标题下的“重新抓取课程结构”文字按钮；
   下面三张入口卡（视频任务 / 文档任务 / 作业与测验，带完成进度）**当标签页用**：点哪张，
@@ -44,8 +45,8 @@
   改动立即生效、下次播放使用，设置存本机 localStorage，不写进 `state/`。
   播放中不让进（点亮按钮用消息条提示先停播）
 - 文档块：同样的完成总览卡（未扫描时是说明卡）；下面是“文档清单”与
-  `全部 / 未完成 / 已完成` 筛选，每行是文档标题、章节和状态标签；扫描完成后自动再扫一次刷新状态。
-  「完成未完成文档」的结果按**上游确认的数量**给（`CompleteDocs` 读本次新增的 `gcli.log` 里
+  `全部 / 未完成 / 已完成` 筛选，每行是文档标题、章节和状态标签；完成文档后自动刷新一次。
+  「完成未完成文档」的结果按**上游确认的数量**给（`CompleteDocs` 读本次新增的 `state/logs/gcli.log` 及其轮转文件里
   `完成 X，跳过 Y，失败 Z`），不要拿完成前后的未完成数量当依据：平台卡片上的 `isPassed`
   有时不回写，列表会一直显示未完成，按数量会误报“没有文档完成”。done>0 但列表没变时，
   提示“列表状态还没更新（平台有时延迟），稍后点重新扫描确认”。
@@ -60,9 +61,8 @@
   `prefers-reduced-motion` 时不做淡出。切换页面或切换块统一回到顶部
 - 测验设置：`state/config.toml` 的 LLM 接口、模型、Key、题型、间隔和自动交卷开关；
   与 CLI 共用同一份配置。**设置页默认接 DeepSeek**（`https://api.deepseek.com/v1` +
-  `deepseek-flash`，更强的可填 `deepseek-v4-pro`；旧的 `deepseek-chat` 已下线，不要再用）：
-  上游默认值还是 OpenAI，GUI 在“没配过”（未启用、没填 Key、仍是 OpenAI 默认地址与模型）
-  时把显示值换成 DeepSeek，用户配过就照原值显示；见 `guiLLMDefaults`。
+  `deepseek-flash`，更强的可填 `deepseek-v4-pro`）。上游 1.6.0 已默认接 DeepSeek。
+  GUI 在未启用、没填 Key 时兼容旧版 OpenAI 默认配置与新版 DeepSeek 默认地址，见 `guiLLMDefaults`。
   API Key 下面给一条给小白看的入口「到 DeepSeek 控制台申请」，
   用 `BrowserOpenURL` 打开 `https://platform.deepseek.com/api_keys`，不要做站内跳转
 - 关于弹窗：点顶栏品牌“hsc 课程助手”弹出，显示版本、登录态与数据说明；不再是独立页面
@@ -76,7 +76,7 @@
   debug 还会通过 `hsc.SetPlayTrace` 把每次上报的明细写进同一份日志（`[播放]` 标签：
   上报开始、每次 report 的 played/duration/passed、95%→98% 阶梯、换 token 补报、最终放弃），
   专门用来排查“多次上报仍未通过”；release 不设置回调，不产生这些日志。
-  release 构建不写任何日志文件，也不把内部信息落盘。日志里不记密码、cookie、API Key 和验证码识别结果
+  上游 `state/logs/gcli.log` 用于文档与交卷统计，两种构建都沿用它。密码、cookie、API Key 和验证码识别结果不写入 GUI 调试日志
 
 子页面（登录 / 课程 / 课程页 / 测验设置 / 调试）的**大标题放在容器外**：页面级标题（32px）
 在白色面板上方、贴着页面背景，面板只放表单、列表、状态等内容；带有操作的子页面，按钮放在
@@ -122,14 +122,16 @@ Wails v2 没有稳定的多窗口能力，不要用多个窗口拆分；每个�
   `refreshedVideo` / `courseRT` / `speedLimited` / `playTimeSeconds`，不要把这些协议
   逻辑复制进 GUI；上游改播放规则时对照 `go/video.go`
 - 进度走 `play:progress` 事件，状态与字段见 `docs/api.md`
+- 转码中等尚未就绪的视频先放到队尾，处理完可播放的视频后按 60、120、240 秒等待重试。
+  `waiting` 事件在视频总览卡显示等待提示，停止按钮可立即取消等待。
 - 播放通过一个任务点就把 `isPassed` 写回 `state/course/course.json`，CLI 读同一份缓存；
   倍速范围 1–25、上报间隔 1–30 秒（默认 10，见 `StartPlay` 的 `tickSec`），两者都只由界面传入，
   后端做一次范围收敛（speed 1–25、tick 1–30）。**界面固定传 `allowLimited=true`**：
   限速课也按设置的倍速播（用户已确认这是产品行为，不再提供开关）；后端 `allowLimited=false`
   时仍保留“强制 1 倍”的语义供 CLI/测试使用。播放设置页用一行说明讲清平台可能不判定通过、
   需要补看或降速重试，不要弹二次确认
-- 文档任务直接复用上游 `scanCourse` / `cmdDoc`（`state/course/scan.json`），不复制文档
-  任务 URL；扫描与完成后重新扫描刷新状态，界面用 busy 提示
+- 课程结构抓取和附件扫描都复用上游 `refreshCourse`，一次更新 `state/course/course.json` 与
+  `state/course/scan.json`。文档完成复用 `cmdDoc`，完成后用同一刷新入口获取平台状态
 - 播放结果反馈：单个任务点失败时把它记进前端的 `failedVideos`，列表状态显示红色「失败」，
   并用消息条提示未通过；总览卡只保留「未完成 / 限 1 倍速」两个小标签，**不要再加成功/失败计数**。
   一轮结束（`finished`）按 `fail` 数量给
@@ -149,8 +151,8 @@ Wails v2 没有稳定的多窗口能力，不要用多个窗口拆分；每个�
 - 自动答题编排在 `internal/hsc/quiz_auto.go`，复用上游 `loadConfig` / `answerFromBank` /
   `solveOne` / `storeAnswer` / `loadBank` / `saveBank`，不复制 LLM 协议；进度走
   `quiz:progress` 事件，答案写 `state/quiz/answers.json`（与旧答案合并）和 `qbank.json`
-- 交卷直接调用上游 `cmdQuizSubmit`（`go/quiz.go`），结果从本次新增的 `state/gcli.log`
-  解析；前端必须二次确认。答卷和交卷是状态变更操作，不要做成后台自动执行
+- 交卷直接调用上游 `cmdQuizSubmit`（`go/quiz.go`），结果从 `state/logs/gcli.log` 及其轮转文件的
+  本次新增内容解析。前端必须二次确认，答题与交卷前检查题目缓存的课程及教学班归属
 - 自动答题点下去先看配置：没启用或没存 Key 就**跳测验设置页**并在消息条说明“先启用并填 Key”，
   不弹确认框；配置齐全才弹确认，文案要区分是否开了自动交卷（开了明确写“答完会自动交卷、不能再改”）
 - 界面上要讲清楚「自动答题 = 把题目交给 AI 模型（DeepSeek）作答，答案只保存本机」：
@@ -202,10 +204,10 @@ AI 工具或会话状态。**代理每次动手前先读这两个文件，状态
 
 上游 `go/` 是 `package main`，函数未导出，不能直接 import。做法：
 
-- `scripts/sync-upstream.ps1` 从 `codeload.github.com` 下载上游 main 分支 tarball
-  （本机 github.com:443 直连不可用，**不要用 `git clone`**），按**功能白名单**复制到
-  `internal/hsc/`，改 `package hsc`
-- 白名单分四组，共 27 个文件：
+- `scripts/sync-upstream.ps1` 通过本机代理从 `codeload.github.com` 下载上游 tarball，默认使用
+  `refs/tags/v1.6.0`（`bb43ec6`），可显式传 `-Ref main` 核对开发分支。按**功能白名单**复制到
+  `internal/hsc/`，改 `package hsc`。本机使用 tarball 同步，无需 `git clone`
+- 白名单共 32 个文件：
   - 登录（13）：`config.go httpc.go jar.go jar_uid.go util.go session.go
     creds.go cred_cmd.go cas.go rsa512.go captcha.go login_cmd.go logout.go`
   - 课程与任务点（8）：`courses.go course.go init_cmd.go args.go parallel.go
@@ -213,6 +215,7 @@ AI 工具或会话状态。**代理每次动手前先读这两个文件，状态
   - 作业与测验（1）：`quiz.go`
   - 自动答题（5）：`quiz_solve.go quiz_llm.go quiz_bank.go quiz_peek.go config_toml.go`；
     GUI 编排在 `internal/hsc/quiz_auto.go`，重跑脚本不会覆盖它
+  - 1.6.0 新增依赖（5）：`flags.go color.go color_other.go color_windows.go study_progress.go`
 - 不复制 CLI 入口（`main.go` `help.go` `pause.go`）和仓库里的 `hsc-pr.exe`；
   `args.go` 等辅助文件只在白名单功能需要时加入
 - **不改上游文件逻辑**：GUI 适配集中在新文件 `internal/hsc/gui.go`，包括启动时切到

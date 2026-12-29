@@ -7,10 +7,10 @@ import (
 	"strings"
 )
 
-// 题库缓存：按 qid 记住答过的题，重刷同一门课不用再调接口。
+// 题库缓存：按 qid 记住答过的题，再次作答同一门课无需调用接口。
 //
 // 选项类题目存的是「选中选项的文本」，复用时会按文本在当前选项里反查字母，
-// 这样即使老师在后台开了选项乱序也不会答错。题干指纹用于防止 qid 被复用到别的题。
+// 这样即使教师在后台启用选项乱序也不会答错。题干指纹用于防止 qid 被复用到别的题。
 type BankEntry struct {
 	Kind   string   `json:"kind"`
 	Stem   string   `json:"stem"`
@@ -143,35 +143,30 @@ func storeAnswer(b Bank, q Question, kind string, ans any) {
 
 // cmdQuizBank 查看或清空题库缓存
 func cmdQuizBank(args []string) error {
-	clear := false
-	for _, a := range args {
-		if a == "--clear" || a == "-c" {
-			clear = true
-		}
-	}
+	clear := hasFlag(args, "--clear")
 	if clear {
 		if err := saveBank(Bank{}); err != nil {
 			return err
 		}
-		fmt.Println("题库缓存已清空")
+		outln("题库缓存已清空")
 		return nil
 	}
 
 	b := loadBank()
 	if len(b) == 0 {
-		fmt.Println("题库为空，跑 hsc quiz solve 会自动积累")
+		outln("题库为空，执行 hsc quiz solve 会自动积累")
 		return nil
 	}
 	count := map[string]int{}
 	for _, e := range b {
 		count[e.Kind]++
 	}
-	fmt.Printf("题库共 %d 题  %s\n", len(b), bankPath())
+	outf("题库共 %d 题  %s", len(b), bankPath())
 	for _, k := range []string{"choice", "multi", "judge", "fill", "essay"} {
 		if n := count[k]; n > 0 {
-			fmt.Printf("  %-7s %d\n", k, n)
+			fmt.Printf("%-7s %d\n", k, n)
 		}
 	}
-	fmt.Println("\n清空: hsc quiz bank --clear    跳过缓存作答: hsc quiz solve --no-cache")
+	outln("清空: hsc quiz bank --clear    跳过缓存作答: hsc quiz solve --no-cache")
 	return nil
 }
