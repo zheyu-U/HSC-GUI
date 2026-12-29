@@ -44,7 +44,7 @@ jobs:
           version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
           test "$version" = "$(node -p 'require("./wails.json").info.productVersion')"
           test "$version" = "$(sed -n 's/^const appVersion = "\([^"]*\)"$/\1/p' app.go)"
-          lipo -verify_arch x86_64 arm64 "$binary"
+          lipo "$binary" -verify_arch x86_64 arm64
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
       - name: Check app startup with empty state
