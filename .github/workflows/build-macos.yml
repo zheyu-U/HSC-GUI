@@ -72,7 +72,7 @@ jobs:
           version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
           mkdir -p build/bin/release
           ditto -c -k --keepParent "$app" "build/bin/release/hsc-gui_${version}_darwin_universal.zip"
-      - uses: actions/upload-artifact@ff0867a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: macos-universal
           path: build/bin/release/*_darwin_universal.zip
