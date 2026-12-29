@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -340,18 +341,31 @@ func TestResolveStateRoot(t *testing.T) {
 	}
 	exe := filepath.Join(bin, "hsc-gui.exe")
 
-	if got := resolveStateRoot(false, root, exe); got != bin {
-		t.Fatalf("打包模式应使用 exe 目录，got %q", got)
+	checkRoot := func(dev bool, start, want string) {
+		t.Helper()
+		got, err := resolveStateRoot(dev, start, exe)
+		if err != nil || got != want {
+			t.Fatalf("resolveStateRoot(%t, %q, %q) = %q, %v，期望 %q", dev, start, exe, got, err, want)
+		}
 	}
-	if got := resolveStateRoot(true, root, exe); got != root {
-		t.Fatalf("开发模式应使用项目根目录，got %q", got)
-	}
-	if got := resolveStateRoot(true, bin, exe); got != root {
-		t.Fatalf("开发模式应从子目录向上找到项目根，got %q", got)
-	}
+	checkRoot(false, root, bin)
+	checkRoot(true, root, root)
+	checkRoot(true, bin, root)
 	empty := t.TempDir()
-	if got := resolveStateRoot(true, empty, exe); got != empty {
-		t.Fatalf("开发模式找不到 wails.json 时应留在当前目录，got %q", got)
+	checkRoot(true, empty, empty)
+}
+
+func TestStateRootForMacApp(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("此测试仅在 macOS 上运行")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	exe := filepath.Join(t.TempDir(), "hsc-gui.app", "Contents", "MacOS", "hsc-gui")
+	got, err := resolveStateRoot(false, t.TempDir(), exe)
+	want := filepath.Join(home, "Library", "Application Support", "com.wails.hsc-gui")
+	if err != nil || got != want {
+		t.Fatalf("macOS 应用数据目录为 %q, %v，期望 %q", got, err, want)
 	}
 }
 
@@ -394,9 +408,9 @@ func TestStateDirFollowsExe(t *testing.T) {
 	}
 
 	exe := filepath.Join(bin, "hsc-gui.exe")
-	root := resolveStateRoot(false, proj, exe)
-	if root != bin {
-		t.Fatalf("打包模式应从项目根目录落到 exe 目录，got %q", root)
+	root, err := resolveStateRoot(false, proj, exe)
+	if err != nil || root != bin {
+		t.Fatalf("打包模式应使用 exe 目录，got %q, %v", root, err)
 	}
 
 	oldWd, err := os.Getwd()

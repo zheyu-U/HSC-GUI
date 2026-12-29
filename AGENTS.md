@@ -5,7 +5,7 @@
 ## 这是什么
 
 [hust-smartcourse-cli](https://github.com/xcdoge/hust-smartcourse-cli) 的 GUI 外壳。
-技术栈 **Wails v2**（Go 后端 + Vue 3 前端），产物单文件 exe。
+技术栈 **Wails v2**（Go 后端 + Vue 3 前端），产物为 Windows 单文件 exe 和 macOS 通用 `.app`。
 
 本仓库只做编排和展示，**不 fork 业务逻辑**。协议细节（CAS 登录、播放签名、
 交卷端点、限速判断）全部留在上游代码里。
@@ -70,7 +70,7 @@
   文档任务、作业与测验和常见问题。页面里的长说明尽量收进这里，正文只留一句短提示，
   不要再往面板里堆段落
 - 调试：只有 debug 构建显示，放环境信息、调用日志和原始会话 JSON；顶栏「打开日志」用
-  `OpenDebugLog` 在资源管理器里定位当天日志。**debug 构建把每条调用/事件/错误同时追加到
+  `OpenDebugLog` 在资源管理器或 Finder 里定位当天日志。**debug 构建把每条调用/事件/错误同时追加到
   `state/logs/gui-debug-YYYYMMDD.log`**（一天一个文件，超过 2MB 轮转成 `.1.log`，启动时先记
   版本、exe、工作目录、state 目录、Go 版本、登录态与账号尾号），方便事后对着账号排查；
   debug 还会通过 `hsc.SetPlayTrace` 把每次上报的明细写进同一份日志（`[播放]` 标签：
@@ -230,10 +230,12 @@ GUI 直接读写与上游 CLI **完全相同**的 `state/` 布局，加密凭据
 （AES-256-GCM + scrypt，密钥绑机器）。CLI 登录过 GUI 即用，反之亦然。
 路径一律走上游 `statePath(name)`，不手搓 `state/xxx`。
 
-state 目录位置由 `internal/hsc/gui.go` 的 `resolveStateRoot` 决定：打包后的 exe
-**一律切到 exe 所在目录**，从快捷方式、终端或项目根目录启动都读同一份 state；
-只有 `wails dev`（Wails 的 `dev` 构建标签，见 `internal/hsc/state_mode_dev.go`）
-留在项目根目录。不要再用 wails.json 是否存在来判断运行模式。
+state 目录位置由 `internal/hsc/gui.go` 的 `resolveStateRoot` 决定：
+
+- Windows 打包后的 exe 切到 exe 所在目录，快捷方式、终端和项目目录启动都读同一份 state。
+- macOS 打包后的 `.app` 使用 `~/Library/Application Support/com.wails.hsc-gui/state/`。
+  从这个 `state/` 的上一级目录运行 CLI 即可共享数据，替换应用包可以保留数据。
+- `wails dev` 通过 Wails 的 `dev` 构建标签留在项目根目录，见 `internal/hsc/state_mode_dev.go`。
 
 ## 文案约定（硬要求）
 
@@ -276,6 +278,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\sync-upstream.ps
 $env:HSC_CLI_BIN = "<path>\hsc.exe"
 go test ./internal/hsc -run TestCredentialInteropWithCLI -v
 ```
+
+macOS 使用 Xcode Command Line Tools 和 `wails build -platform darwin/universal` 生成
+`build/bin/hsc-gui.app`。GitHub Actions 的 macOS 构建会校验 Intel 与 Apple 芯片架构，并将应用打包为 ZIP。
 
 模式差异：release 界面只显示关键信息（账号、登录状态、是否记住账号、课程配置），
 不显示 state 路径、cookie 数、原始 JSON；debug 额外显示调试面板、绑定调用日志和原始数据。

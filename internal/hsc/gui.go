@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,36 +27,51 @@ import (
 var initOnce sync.Once
 var initErr error
 
-// InitState 初始化 state 目录。
-// GUI 必须与 CLI 读写同一份 state：打包后的 exe 一律切到 exe 所在目录，
-// 从快捷方式、终端或项目目录启动都落到同一份 state；只有 wails dev（dev 构建标签）
-// 留在项目根目录，方便本地调试。
+// InitState 在与启动方式无关的目录中初始化 CLI 兼容的 state。
 func InitState() error {
 	initOnce.Do(func() {
 		cwd, _ := os.Getwd()
 		exePath, _ := os.Executable()
-		if root := resolveStateRoot(devMode, cwd, exePath); root != "" {
-			_ = os.Chdir(root)
+		root, err := resolveStateRoot(devMode, cwd, exePath)
+		if err != nil {
+			initErr = err
+			return
+		}
+		if root != "" {
+			if err := os.MkdirAll(root, 0o700); err != nil {
+				initErr = fmt.Errorf("创建应用数据目录失败：%w", err)
+				return
+			}
+			if err := os.Chdir(root); err != nil {
+				initErr = fmt.Errorf("打开应用数据目录失败：%w", err)
+				return
+			}
 		}
 		initErr = initPaths()
 	})
 	return initErr
 }
 
-// resolveStateRoot 决定 state 目录放在哪个目录：
-// 开发模式用带 wails.json 的项目根目录，打包后一律用 exe 所在目录。
-// 这样 exe 从任意工作目录启动都不会读到另一份 state。
-func resolveStateRoot(dev bool, cwd, exePath string) string {
-	if !dev {
-		if exePath != "" {
-			return filepath.Dir(exePath)
+func resolveStateRoot(dev bool, cwd, exePath string) (string, error) {
+	if dev {
+		if root, ok := findProjectRoot(cwd); ok {
+			return root, nil
 		}
-		return cwd
+		return cwd, nil
 	}
-	if root, ok := findProjectRoot(cwd); ok {
-		return root
+	if exePath == "" {
+		return cwd, nil
 	}
-	return cwd
+	exeDir := filepath.Dir(exePath)
+	// Finder 启动的应用包可以随时替换。把可写数据放在包外，由同一用户的 CLI 共享。
+	if runtime.GOOS == "darwin" && strings.HasSuffix(exeDir, ".app/Contents/MacOS") {
+		supportDir, err := os.UserConfigDir()
+		if err != nil {
+			return "", fmt.Errorf("找不到 macOS 的应用数据目录：%w", err)
+		}
+		return filepath.Join(supportDir, "com.wails.hsc-gui"), nil
+	}
+	return exeDir, nil
 }
 
 // findProjectRoot 从 dir 起向上找带 wails.json 的目录（开发模式用）。

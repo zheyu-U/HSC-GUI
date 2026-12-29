@@ -1,0 +1,80 @@
+name: Build macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  universal:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '1'
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend and check Go packages
+        run: |
+          npm ci --prefix frontend
+          npm run build --prefix frontend
+          go build ./...
+          go vet ./...
+          go test ./...
+          go test -tags debug ./...
+      - name: Build and verify universal app
+        run: |
+          wails_version="$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)"
+          go install "github.com/wailsapp/wails/v2/cmd/wails@${wails_version}"
+          "$(go env GOPATH)/bin/wails" build -m -nosyncgomod -s -trimpath -platform darwin/universal -o hsc-gui
+          app=build/bin/hsc-gui.app
+          binary="$app/Contents/MacOS/hsc-gui"
+          plutil -lint "$app/Contents/Info.plist"
+          version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
+          test "$version" = "$(node -p 'require("./wails.json").info.productVersion')"
+          test "$version" = "$(sed -n 's/^const appVersion = "\([^"]*\)"$/\1/p' app.go)"
+          lipo -verify_arch x86_64 arm64 "$binary"
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+      - name: Check app startup with empty state
+        run: |
+          smoke_home="$(mktemp -d)"
+          HOME="$smoke_home" build/bin/hsc-gui.app/Contents/MacOS/hsc-gui >"$smoke_home/startup.log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+          state_dir="$smoke_home/Library/Application Support/com.wails.hsc-gui/state"
+          for attempt in {1..20}; do
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              break
+            fi
+            if test -d "$state_dir/auth" && test -d "$state_dir/course" && test -d "$state_dir/quiz" && test -d "$state_dir/logs"; then
+              echo "Application initialized state in Application Support"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$smoke_home/startup.log"
+          exit 1
+      - name: Archive app
+        run: |
+          app=build/bin/hsc-gui.app
+          version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
+          mkdir -p build/bin/release
+          ditto -c -k --keepParent "$app" "build/bin/release/hsc-gui_${version}_darwin_universal.zip"
+      - uses: actions/upload-artifact@ff0867a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-universal
+          path: build/bin/release/*_darwin_universal.zip
+          if-no-files-found: error
+          compression-level: 0

@@ -1,11 +1,10 @@
 # hsc 课程助手（GUI）
 
 hsc 课程助手是 [hust-smartcourse-cli](https://github.com/xcdoge/hust-smartcourse-cli)
-的 Windows 图形界面。刷课、文档任务、作业测验和自动答题都收进一个单文件 exe，
-不用记命令行参数，也不用手动拼链接。
+的图形界面，提供视频任务、文档任务、作业测验和自动答题。
 
-- 产物：`hsc-gui.exe`，单文件（约 13 MB），前端资源打包在内，不需要另外装运行时
-- 平台：Windows 10 / 11（依赖系统自带的 WebView2）
+- Windows 10 / 11（x64）使用单文件 exe，依赖 WebView2
+- macOS 12 及以上使用通用 `.app`，支持 Intel 和 Apple 芯片
 - 当前版本 **1.0.1**。[发布说明](docs/release-1.0.1.md)
 - 和 hust-smartcourse-cli 共用同一份 `state/`：命令行登录过，GUI 直接能用，反过来也一样
 
@@ -38,12 +37,15 @@ hsc 课程助手是 [hust-smartcourse-cli](https://github.com/xcdoge/hust-smartc
 
 ## 下载与运行
 
-1. 到 [Releases](https://github.com/zheyu-U/HSC-GUI/releases) 下载最新的 `hsc-gui_*_windows_amd64.exe`
-2. 放进一个单独的文件夹再双击运行——`state/` 会生成在 exe 旁边，换文件夹等于换一份数据
-3. 首页点「开始刷课吧」→ 扫码登录 → 选课
-4. 课程页三块当标签页用：视频任务 / 文档任务 / 作业与测验
+在发布页下载对应平台的文件。[Releases](https://github.com/zheyu-U/HSC-GUI/releases)
 
-升级时先退出程序，把新版 exe 放进原来的文件夹，保留 `state/`。如果要沿用旧快捷方式，把新版改成旧版的文件名后再替换。
+- Windows 下载 `hsc-gui_*_windows_amd64.exe`，放进一个单独的文件夹再运行。
+  升级时先退出程序，在原文件夹替换 exe，保留旁边的 `state/`。
+- macOS 下载 `hsc-gui_*_darwin_universal.zip`，解压后把 `hsc-gui.app` 拖进「应用程序」。
+  本版使用 ad-hoc 签名，首次打开可能需要在「系统设置 → 隐私与安全性」确认。
+  升级时替换 `.app` 即可。[Apple 打开应用说明](https://support.apple.com/zh-cn/102445)
+
+启动后点「开始刷课吧」，扫码登录并选课。
 
 要用自动答题，先在「测验设置」里勾上「启用自动答题」并填 DeepSeek API Key。
 接口地址和模型已经预填好，使用默认模型可保持 `deepseek-flash`。
@@ -86,7 +88,7 @@ hsc 课程助手是 [hust-smartcourse-cli](https://github.com/xcdoge/hust-smartc
 
 ## 从源码构建
 
-需要 Go（本机 1.27.3）、Node.js、[Wails CLI](https://wails.io) v2.17.1。
+需要 Go 1.26 或以上、Node.js 和 Wails CLI v2.17.1。macOS 需安装 Xcode Command Line Tools。[Wails 安装说明](https://v2.wails.io/docs/gettingstarted/installation/)
 
 ```bash
 # release 单文件 exe -> build/bin/hsc-gui.exe
@@ -94,6 +96,9 @@ wails build
 
 # debug 版：多调试面板，并写 state/logs/gui-debug-YYYYMMDD.log
 wails build -tags debug -o hsc-gui-debug.exe
+
+# macOS 通用包，在 macOS 上运行
+wails build -platform darwin/universal
 
 # 后端与前端检查
 go build ./... && go vet ./... && go test ./...
@@ -126,6 +131,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\sync-upstream.ps
 
 ## 数据放在哪
 
-`state/` 全部在本机 exe 旁边：`auth/` 登录 cookie 与加密凭据、`course/` 课程与扫描缓存、
-`quiz/` 题目、答案和题库、`config.toml` 测验设置。文档与交卷的结果统计来自上游的
+`state/` 在 Windows 的 exe 旁边，macOS 位于 `~/Library/Application Support/com.wails.hsc-gui/state/`。
+从 `state/` 的上一级目录运行 CLI 即可共享数据。
+`auth/` 存登录 cookie 和加密凭据，`course/` 存课程与扫描缓存，`quiz/` 存题目、答案和题库，
+`config.toml` 存测验设置。文档与交卷的结果统计来自上游的
 `state/logs/gcli.log`。debug 版额外记录接口调用与播放明细，密码、cookie、API Key 和验证码识别结果不写入调试日志。

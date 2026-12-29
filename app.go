@@ -172,7 +172,7 @@ func (a *App) ClearDebugLog() {
 	a.debugMu.Unlock()
 }
 
-// OpenDebugLog 在资源管理器里定位今天的调试日志文件，仅 debug 构建使用。
+// OpenDebugLog 在系统文件管理器里定位今天的调试日志文件，仅 debug 构建使用。
 func (a *App) OpenDebugLog() error {
 	if !debugBuild {
 		return fmt.Errorf("release 构建不提供调试日志")
@@ -184,11 +184,17 @@ func (a *App) OpenDebugLog() error {
 	if _, err := os.Stat(path); err != nil {
 		return fmt.Errorf("今天还没有日志文件，先操作一下再打开")
 	}
-	if goruntime.GOOS != "windows" {
-		return fmt.Errorf("打开日志目录只支持 Windows")
+	var command *exec.Cmd
+	switch goruntime.GOOS {
+	case "windows":
+		command = exec.Command("explorer.exe", "/select,"+path)
+	case "darwin":
+		command = exec.Command("/usr/bin/open", "-R", path)
+	default:
+		return fmt.Errorf("请从调试信息页查看日志路径")
 	}
-	if err := exec.Command("explorer.exe", "/select,"+path).Start(); err != nil {
-		return fmt.Errorf("打开资源管理器失败: %w", err)
+	if err := command.Start(); err != nil {
+		return fmt.Errorf("无法打开日志位置，请从调试信息页查看日志路径")
 	}
 	return nil
 }
